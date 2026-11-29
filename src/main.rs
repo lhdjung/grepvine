@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, IsTerminal};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -27,18 +28,22 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(100);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
 /// Max matching lines rga returns for one preview.
 const PREVIEW_MAX_MATCHES: &str = "300";
+/// Max files listed in a directory's preview.
+const PREVIEW_MAX_FILES: usize = 1000;
 /// File list width in percent of the window: default and limits.
 const SPLIT: (u16, u16, u16) = (40, 15, 85);
 const USAGE: &str = "\
 usage: grepvine [-c|--contents] [-n|--names] [-b|--both] [--] [query...]
   -c, --contents  search file contents (default)
   -n, --names     search file names
-  -b, --both      search both
+  -b, --both      search both, same as -c -n (name search also finds directories)
+A query ending in / finds directories only by name, e.g. plan/ (/ alone: all of them).
+  -a, --all       include ignored and hidden files (.git stays out)
   --sort KEY      hits (default), name, path, type, modified or size
   -r, --reverse   reverse the sort order
   --theme NAME    grape (default), lagoon, vintage or brass (also $GREPVINE_THEME)
-In the TUI, Tab / Shift-Tab (or a click) switch modes, Ctrl-S cycles the sort order,
-Ctrl-R reverses it, and Ctrl-T cycles themes. Sort order and theme are remembered
+In the TUI, Tab / Shift-Tab (or a click) switch modes, Ctrl-O toggles --all,
+Ctrl-S cycles the sort order, Ctrl-R reverses it, and Ctrl-T cycles themes. Sort order and theme are remembered
 in ~/.config/grepvine/.";
 
 /// Colors by role. Truecolor; downsampled to xterm-256 where COLORTERM doesn't say truecolor.
@@ -184,6 +189,8 @@ struct FileHit {
     /// Content hits (0 if the file only matched by name).
     hits: u64,
     name_match: bool,
+    /// A directory (found by name search).
+    dir: bool,
     size: u64,
     modified: SystemTime,
 }
@@ -234,6 +241,9 @@ struct App {
     touched: bool,
     sort: Sort,
     reverse: bool,
+    /// Include ignored and hidden files (--all / Ctrl-O).
+    all: bool,
+    all_rect: Rect,
     cache: [Option<Cached>; 3],
     /// Every search/preview job gets a fresh id; messages from older jobs are dropped.
     next_id: u64,
@@ -282,6 +292,8 @@ impl App {
             touched: false,
             sort: Sort::Hits,
             reverse: false,
+            all: false,
+            all_rect: Rect::default(),
             cache: Default::default(),
             next_id: 0,
             search_id: 0,
@@ -336,8 +348,11 @@ impl App {
         if self.query.is_empty() {
             return;
         }
+        // A trailing / limits name search to folders (an escaped \/ is just a slash).
+        let folders = self.query.ends_with('/') && !self.query.ends_with("\\/");
+        let name_query = if folders { &self.query[..self.query.len() - 1] } else { &self.query };
         // Validate the regex once for both modes; rga's own errors go to /dev/null.
-        let re = match name_regex(&self.query) {
+        let re = match name_regex(name_query) {
             Ok(re) => re,
             Err(e) => {
                 let msg = e.to_string();
@@ -347,28 +362,36 @@ impl App {
         };
         let id = self.search_id;
         if self.mode.contents() {
-            let mut cmd = Command::new("rga");
+            let mut cmd = self.command("rga");
             cmd.args(["--json", "--", &self.query]);
             let job = self.spawn(id, cmd, parse_end);
             self.searches.extend(job);
         }
         if self.mode.names() {
-            let mut cmd = Command::new("rg");
+            let mut cmd = self.command("rg");
             cmd.arg("--files");
-            let job = self.spawn(id, cmd, move |path| {
-                re.is_match(basename(path)).then(|| found(path.to_string(), 0, true))
-            });
+            let mut seen = HashSet::new();
+            let job = self.spawn(id, cmd, move |path| name_matches(&re, folders, path, &mut seen));
             self.searches.extend(job);
         }
         self.pending = self.searches.len();
     }
 
+    /// `rga` or `rg`, with `--all` applied.
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        if self.all {
+            cmd.args(["--no-ignore", "--hidden", "--glob=!.git"]);
+        }
+        cmd
+    }
+
     /// Runs `cmd` and sends whatever `parse` picks out of its output lines, then `Done`.
-    fn spawn(
+    fn spawn<I: IntoIterator<Item = Msg>>(
         &mut self,
         id: u64,
         mut cmd: Command,
-        parse: impl Fn(&str) -> Option<Msg> + Send + 'static,
+        mut parse: impl FnMut(&str) -> I + Send + 'static,
     ) -> Option<Group> {
         let spawned = cmd
             .stdin(Stdio::null())
@@ -388,10 +411,10 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(msg) = parse(&line)
-                    && tx.send((id, msg)).is_err()
-                {
-                    return;
+                for msg in parse(&line) {
+                    if tx.send((id, msg)).is_err() {
+                        return;
+                    }
                 }
             }
             let _ = tx.send((id, Msg::Done));
@@ -420,6 +443,22 @@ impl App {
         self.info.clear();
         let Some(f) = self.selected() else { return };
         let (path, hits) = (f.path.clone(), f.hits);
+        let id = self.preview_id;
+
+        if f.dir {
+            // The files inside, as name search sees them (the info is set once the listing is done).
+            let mut cmd = self.command("rg");
+            cmd.args(["--files", "--sort=path", "--", &path]);
+            let prefix = format!("{path}/");
+            let mut n = 0u64;
+            self.preview_proc = self.spawn(id, cmd, move |file| {
+                n += 1;
+                let text = file.strip_prefix(&prefix).unwrap_or(file).to_string();
+                (n <= PREVIEW_MAX_FILES as u64).then(|| Msg::Preview(PreviewLine { number: Some(n), text, hits: vec![] }))
+            });
+            self.preview_loading = self.preview_proc.is_some();
+            return;
+        }
 
         let mut cmd = Command::new("rga");
         cmd.args(["--json", "-n", "-m", PREVIEW_MAX_MATCHES]);
@@ -429,7 +468,6 @@ impl App {
             cmd.args(["-e", "^", "--"]); // name-only match: start of the (extracted) text
         }
         cmd.arg(&path);
-        let id = self.preview_id;
         self.preview_proc = self.spawn(id, cmd, parse_preview);
         self.preview_loading = self.preview_proc.is_some();
 
@@ -455,7 +493,14 @@ impl App {
                 match msg {
                     Msg::Preview(line) => self.preview.push(line),
                     Msg::Info(info) => self.info = info,
-                    Msg::Done => self.preview_loading = false,
+                    Msg::Done => {
+                        self.preview_loading = false;
+                        if self.selected().is_some_and(|f| f.dir) {
+                            let n = self.preview.len();
+                            let more = if n >= PREVIEW_MAX_FILES { "+" } else { "" };
+                            self.info = format!("{n}{more} file{}", if n == 1 { "" } else { "s" });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -491,7 +536,8 @@ impl App {
                 .sort_by_cached_key(|f| (basename(&f.path).to_lowercase(), f.path.clone())),
             Sort::Path => self.files.sort_by_cached_key(|f| (f.path.to_lowercase(), f.path.clone())),
             Sort::Type => self.files.sort_by_cached_key(|f| {
-                (extension(&f.path), basename(&f.path).to_lowercase(), f.path.clone())
+                let ext = if f.dir { String::new() } else { extension(&f.path) };
+                (!f.dir, ext, basename(&f.path).to_lowercase(), f.path.clone())
             }),
             Sort::Modified => {
                 self.files.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| by_path(a, b)))
@@ -505,6 +551,14 @@ impl App {
         self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
         let at = keep.and_then(|p| self.index.get(&p).copied()).unwrap_or(0);
         self.list.select((!self.files.is_empty()).then_some(at));
+    }
+
+    fn toggle_all(&mut self) {
+        self.all = !self.all;
+        self.cache = Default::default(); // cached results were found with the other setting
+        self.start_search();
+        let what = if self.all { "including" } else { "skipping" };
+        self.message = Some((format!("{what} ignored and hidden files · ctrl-o"), THEMES[self.theme].accent));
     }
 
     fn cycle_sort(&mut self) {
@@ -654,6 +708,7 @@ impl App {
                 self.message = Some((msg, THEMES[self.theme].accent));
             }
             KeyCode::Char('s') if ctrl => self.cycle_sort(),
+            KeyCode::Char('o') if ctrl => self.toggle_all(),
             KeyCode::Char('r') if ctrl => {
                 self.reverse = !self.reverse;
                 self.resort();
@@ -703,6 +758,8 @@ impl App {
                     self.dragging = true;
                 } else if self.sort_rect.contains(pos) {
                     self.cycle_sort();
+                } else if self.all_rect.contains(pos) {
+                    self.toggle_all();
                 } else if let Some(&(_, mode)) = self.pills.iter().find(|(r, _)| r.contains(pos)) {
                     if mode != self.mode {
                         self.set_mode(mode);
@@ -773,7 +830,10 @@ impl App {
             });
             menu.push(Span::raw(" "));
         }
-        menu.extend([" ⇆ ".fg(t.muted), "tab".fg(t.accent).bold()]);
+        menu.extend([" ⇆ ".fg(t.muted), "tab".fg(t.accent).bold(), "   ".into()]);
+        let all_x = x + 9; // past " ⇆ tab   "
+        menu.push(if self.all { " ✓ all files ".fg(INK).bg(t.accent).bold() } else { " ○ all files ".fg(t.secondary) });
+        menu.extend([" ".into(), "^o".fg(t.accent).bold()]);
         let menu = Line::from(menu);
         let [prompt_area, query_area, menu_area] = Layout::horizontal([
             Constraint::Length(2),
@@ -785,6 +845,7 @@ impl App {
             .into_iter()
             .map(|(x, w, m)| (Rect::new(menu_area.x + 2 + x, menu_area.y, w, 1), m))
             .collect();
+        self.all_rect = Rect::new(menu_area.x + 2 + all_x, menu_area.y, 13, 1);
         frame.render_widget(menu.right_aligned(), menu_area);
 
         frame.render_widget("❯ ".fg(t.accent).bold(), prompt_area);
@@ -822,6 +883,9 @@ impl App {
                 Line::raw(""),
                 Line::from(vec![" Start typing to search".fg(t.secondary)]),
                 Line::from(vec![" everything in this folder.".fg(t.secondary)]),
+                Line::raw(""),
+                Line::from(vec![" End with ".fg(t.muted), "/".fg(t.accent).bold(), " to find folders".fg(t.muted)]),
+                Line::from(vec![" by name, e.g. ".fg(t.muted), "plan/".fg(t.accent).bold()]),
             ];
             frame.render_widget(Paragraph::new(hint).block(block), area);
             return;
@@ -833,13 +897,16 @@ impl App {
         let selected = self.list.selected();
         let items = self.files.iter().enumerate().map(|(i, f)| {
             let (dir, base) = f.path.split_at(f.path.len() - basename(&f.path).len());
-            let mut spans = vec![badge(&f.path), Span::raw(" ")];
+            let mut spans = vec![badge(f), Span::raw(" ")];
             if show_hits {
                 let hits = if f.hits > 0 { f.hits.to_string() } else { String::new() };
                 spans.push(format!("{hits:>4} ").fg(t.count));
             }
             spans.push(fit_dir(dir, base, room).fg(t.muted));
             spans.push(if f.name_match { base.fg(t.hit).bold() } else { Span::raw(base) });
+            if f.dir {
+                spans.push("/".fg(t.muted));
+            }
             // Row background as item style (not highlight_style), so the badge keeps its color.
             let item = ListItem::new(Line::from(spans));
             if Some(i) == selected { item.style(Style::new().bg(t.selected)) } else { item }
@@ -911,7 +978,10 @@ impl App {
         // Priority: file name + size/length, then the right side, then the path (cut first).
         let mut info = Vec::new();
         if let Some(f) = self.selected() {
-            info.extend([Span::raw(" "), badge(&f.path), " ".into(), basename(&f.path).bold()]);
+            info.extend([Span::raw(" "), badge(f), " ".into(), basename(&f.path).bold()]);
+            if f.dir {
+                info.push("/".bold());
+            }
             if !self.info.is_empty() {
                 info.push(format!("  {}", self.info).fg(t.secondary));
             }
@@ -1005,8 +1075,29 @@ fn parse_end(line: &str) -> Option<Msg> {
 fn found(path: String, hits: u64, name_match: bool) -> Msg {
     let meta = fs::metadata(&path).ok();
     let size = meta.as_ref().map_or(0, |m| m.len());
+    let dir = meta.as_ref().is_some_and(|m| m.is_dir());
     let modified = meta.and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
-    Msg::Found(FileHit { path, hits, name_match, size, modified })
+    Msg::Found(FileHit { path, hits, name_match, dir, size, modified })
+}
+
+/// Name search on one `rg --files` line: the file, plus each directory above it the first time
+/// it shows up (rg doesn't list directories, and this way ignored ones stay out too).
+fn name_matches(re: &Regex, folders_only: bool, path: &str, seen: &mut HashSet<String>) -> Vec<Msg> {
+    let mut out = Vec::new();
+    let mut dir = path;
+    while let Some(i) = dir.rfind('/') {
+        dir = &dir[..i];
+        if !seen.insert(dir.to_string()) {
+            break; // seen before, and so were its parents
+        }
+        if re.is_match(basename(dir)) {
+            out.push(found(dir.to_string(), 0, true));
+        }
+    }
+    if !folders_only && re.is_match(basename(path)) {
+        out.push(found(path.to_string(), 0, true));
+    }
+    out
 }
 
 /// Turns an `rga --json` match/context record into a preview line.
@@ -1054,8 +1145,11 @@ fn extension(path: &str) -> String {
 }
 
 /// A colored, fixed-width file type label, e.g. " PDF ".
-fn badge(path: &str) -> Span<'static> {
-    let ext = extension(path);
+fn badge(f: &FileHit) -> Span<'static> {
+    if f.dir {
+        return " DIR ".fg(INK).bg(rgb(0x9DE0C8)).bold(); // mint
+    }
+    let ext = extension(&f.path);
     // Soft pastels, so they sit well next to any theme.
     let color = rgb(match ext.as_str() {
         "pdf" => 0xF28B82,                                            // coral
@@ -1132,6 +1226,17 @@ fn percent_encode(s: &str) -> String {
         .collect()
 }
 
+/// Programs grepvine needs that aren't on PATH. Just a few stat calls, so startup stays instant.
+fn missing_tools() -> Vec<&'static str> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let on_path = |name: &str| {
+        std::env::split_paths(&path).any(|dir| {
+            fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+    };
+    ["rga", "rg"].into_iter().filter(|name| !on_path(name)).collect()
+}
+
 /// Remembered settings (theme, sort): $XDG_CONFIG_HOME/grepvine/NAME or ~/.config/grepvine/NAME.
 fn config_file(name: &str) -> Option<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -1162,20 +1267,30 @@ fn parse_sort(saved: &str) -> Option<(Sort, bool)> {
     Some((sort, words.next() == Some("reverse")))
 }
 
-fn parse_args() -> (Mode, String, usize, Sort, bool) {
-    let mut mode = Mode::Contents;
+struct Args {
+    mode: Mode,
+    query: String,
+    theme: usize,
+    sort: Sort,
+    reverse: bool,
+    all: bool,
+}
+
+fn parse_args() -> Args {
+    let (mut contents, mut names) = (false, false); // -c and -n add up
     // Precedence: --theme, then $GREPVINE_THEME, then the last Ctrl-T choice.
     let mut theme = std::env::var("GREPVINE_THEME").ok().or_else(|| load_config("theme")).unwrap_or_default();
     // --sort replaces the remembered order (including its direction); -r reverses either.
     let (mut sort, mut reverse) = load_config("sort").as_deref().and_then(parse_sort).unwrap_or((Sort::Hits, false));
     let mut cli_reverse = false;
+    let mut all = false;
     let mut words = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "-c" | "--contents" => mode = Mode::Contents,
-            "-n" | "--names" => mode = Mode::Names,
-            "-b" | "--both" => mode = Mode::Both,
+            "-c" | "--contents" => contents = true,
+            "-n" | "--names" => names = true,
+            "-b" | "--both" => (contents, names) = (true, true),
             "--theme" => theme = args.next().unwrap_or_default(),
             "--sort" => {
                 let key = args.next().unwrap_or_default();
@@ -1186,6 +1301,7 @@ fn parse_args() -> (Mode, String, usize, Sort, bool) {
                 reverse = false;
             }
             "-r" | "--reverse" => cli_reverse = true,
+            "-a" | "--all" => all = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -1199,7 +1315,12 @@ fn parse_args() -> (Mode, String, usize, Sort, bool) {
         }
     }
     let theme = THEMES.iter().position(|t| t.name == theme.trim()).unwrap_or(0);
-    (mode, words.join(" "), theme, sort, reverse || cli_reverse)
+    let mode = match (contents, names) {
+        (true, true) => Mode::Both,
+        (false, true) => Mode::Names,
+        _ => Mode::Contents,
+    };
+    Args { mode, query: words.join(" "), theme, sort, reverse: reverse || cli_reverse, all }
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
@@ -1231,9 +1352,21 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    let (mode, query, theme, sort, reverse) = parse_args();
-    let mut app = App::new(query, mode);
-    (app.theme, app.sort, app.reverse) = (theme, sort, reverse);
+    let args = parse_args();
+    let missing = missing_tools();
+    if !missing.is_empty() {
+        let color = io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        let (cmd, url, off) = if color { ("\x1b[1;35m", "\x1b[4m", "\x1b[0m") } else { ("", "", "") };
+        eprintln!(
+            "grepvine needs rga (ripgrep-all) and rg (ripgrep) on PATH. Missing: {}\n\n\
+             Install on macOS:\n    {cmd}brew install ripgrep-all ripgrep{off}\n\
+             Elsewhere: {url}https://github.com/phiresky/ripgrep-all#installation{off}",
+            missing.join(", ")
+        );
+        std::process::exit(1);
+    }
+    let mut app = App::new(args.query, args.mode);
+    (app.theme, app.sort, app.reverse, app.all) = (args.theme, args.sort, args.reverse, args.all);
     app.start_search();
     let mut terminal = ratatui::init();
     execute!(io::stdout(), EnableMouseCapture)?;
@@ -1302,7 +1435,29 @@ mod tests {
 
     fn hit(path: &str, hits: u64, size: u64) -> FileHit {
         let modified = UNIX_EPOCH + Duration::from_secs(size);
-        FileHit { path: path.into(), hits, name_match: false, size, modified }
+        FileHit { path: path.into(), hits, name_match: false, dir: false, size, modified }
+    }
+
+    #[test]
+    fn name_search_finds_directories_once() {
+        let re = name_regex("plan").unwrap();
+        let mut seen = HashSet::new();
+        let paths = |msgs: Vec<Msg>| {
+            msgs.into_iter()
+                .map(|m| match m {
+                    Msg::Found(f) => f.path,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(name_matches(&re, false, "a/plans/x/ROADMAP.md", &mut seen)), ["a/plans"]);
+        assert!(paths(name_matches(&re, false, "a/plans/x/other.txt", &mut seen)).is_empty()); // already listed
+        assert_eq!(paths(name_matches(&re, false, "a/plans/plan.txt", &mut seen)), ["a/plans/plan.txt"]);
+        assert_eq!(paths(name_matches(&re, false, "b/plans/y.md", &mut seen)), ["b/plans"]);
+        assert!(paths(name_matches(&re, false, "planet.md", &mut seen)).len() == 1);
+        let mut seen = HashSet::new(); // folders only
+        assert_eq!(paths(name_matches(&re, true, "a/plans/plan.txt", &mut seen)), ["a/plans"]);
+        assert!(paths(name_matches(&re, true, "planet.md", &mut seen)).is_empty());
     }
 
     #[test]

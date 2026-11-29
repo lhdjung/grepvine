@@ -9,8 +9,8 @@
 
 ## How it works
 
-- Content search spawns `rga --json -- <query>` (only the per-file `end` records are parsed); name search spawns `rg --files` and filters basenames with a smart-case `regex`. Both stream into one list keyed by path.
-- The preview runs a separate `rga --json -n -C 3` on the selected file only, so memory stays bounded and rga's cache keeps it fast.
+- Content search spawns `rga --json -- <query>` (only the per-file `end` records are parsed); name search spawns `rg --files` and filters basenames with a smart-case `regex`; directories are derived from those paths (each ancestor once), so ignored ones stay out. A trailing `/` in the query limits name search to folders (contents search still gets the literal query, so `https://` works). Both stream into one list keyed by path. `--all` / Ctrl-O adds `--no-ignore --hidden --glob=!.git` to both (see `App::command`).
+- The preview runs a separate `rga --json -n -C 3` on the selected file only, so memory stays bounded and rga's cache keeps it fast. For a directory it lists the files inside (`rg --files DIR`, capped at 1000).
 - Every subprocess is wrapped in `Group`, whose `Drop` kills the whole process group (rga → rg → rga-preproc). Every job has an id; messages from replaced jobs are dropped.
 - Results carry size and mtime (stat'ed in the reader threads) for sorting: hits (default), name, path, type, modified, size; Ctrl-S / click on the list title / `--sort`; Ctrl-R / `-r` reverses. The order is remembered in `~/.config/grepvine/sort` (`--sort` overrides it for one run). The selection follows its file across re-sorts once the user has moved it (`touched`), else stays on top.
 - A finished search is cached per mode (`cache`); switching back with the same query restores it instead of searching again.
@@ -21,11 +21,11 @@
 
 ## What's next
 
-Steps 1–7 of "Status" in `plans/ROADMAP.md` are done. Remaining items there are optional polish (hit navigation, fixed-string toggle, fuzzy filtering, …); ask the user before starting them.
+Steps 1–8 of "Status" in `plans/ROADMAP.md` are done. Remaining items there are optional polish (hit navigation, fixed-string toggle, fuzzy filtering, …); ask the user before starting them.
 
 ## Conventions
 
 - Minimal dependencies (currently ratatui, serde_json, regex, libc, unicode-width). Don't reimplement what rga already does.
 - Startup time matters; no async runtime.
 - `cargo test` and `cargo clippy` must be clean. The TUI can be smoke-tested by driving the release binary through a pty (e.g. Python's `pty.fork()`): send keys, render with `pyte` (and PIL for a PNG to actually look at colors), check for no leftover `rga`/`rg` processes. Stub `open` on PATH so tests don't launch apps.
-- Requires `rga` and `rg` on PATH (`pdfinfo` optional, for PDF page counts).
+- Requires `rga` and `rg` on PATH (`pdfinfo` optional, for PDF page counts); `main` checks PATH for them before starting the TUI (a few stat calls, unmeasurable). They are run, not bundled: rga needs external tools (pdftotext, pandoc) anyway, isn't built as a library, and is AGPL.
