@@ -91,7 +91,7 @@ Enter (or a double-click) opens the selected file in its default app (`open` on 
 
 Pasting puts the text into the query; line breaks and tabs in it become spaces, so a pasted line never opens a file.
 
-Readline keys work everywhere: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Alt-B, Alt-F, Alt-D. On macOS, the ⌥ and ⌘ shortcuts depend on the terminal translating them into those keys. Ghostty does this by default for ⌘⌫, ⌘←/→ and ⌥←/→; if ⌥⌫ deletes only one character, add `keybind = alt+backspace=text:\x1b\x7f` to Ghostty's config. In iTerm2 and Terminal.app, set Option to act as Meta (Esc+) for the ⌥ shortcuts; ⌘ shortcuts there need custom key mappings, so use Ctrl-U, Ctrl-A and Ctrl-E instead.
+Readline keys work everywhere: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Alt-B, Alt-F, Alt-D. On macOS, the ⌥ and ⌘ shortcuts depend on the terminal translating them into those keys. Ghostty does this by default for ⌘⌫, ⌘←/→ and ⌥←/→; if ⌥⌫ deletes only one character, add `keybind = alt+backspace=text:\x1b\x7f` to Ghostty's config. In iTerm2 and Terminal.app, set Option to act as Meta (Esc+) for the ⌥ shortcuts; ⌘ shortcuts there need custom key mappings, so use Ctrl-U, Ctrl-A and Ctrl-E instead. If Backspace deletes a whole word, your terminal sends Ctrl-H for it (which is Ctrl-Backspace on Linux); set it to send `^?` (DEL) for Backspace.
 
 **Mouse:** click a result to select it, double-click to open it; click Contents, Names, Both, `.*`, "all files" or the sort label to change them; drag the line between the two panels to resize them; scroll the list or the preview with the wheel.
 

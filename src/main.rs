@@ -35,6 +35,8 @@ const MESSAGE_TIME: Duration = Duration::from_secs(3);
 /// Rows left above a hit line after jumping to it (Shift-↓/↑), like rga's `-C 3` context.
 const HIT_MARGIN: usize = 3;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Tab stops in the preview (bat's default).
+const TAB_WIDTH: usize = 4;
 /// Max matching lines rga returns for one preview.
 const PREVIEW_MAX_MATCHES: &str = "300";
 /// Max files listed in a directory's preview.
@@ -42,7 +44,7 @@ const PREVIEW_MAX_FILES: usize = 1000;
 /// File list width in percent of the window: default and limits.
 const SPLIT: (u16, u16, u16) = (40, 15, 85);
 const USAGE: &str = "\
-usage: grepvine [-c|--contents] [-n|--names] [-b|--both] [--] [query...]
+usage: grepvine [options] [--] [query...]
   -c, --contents  search file contents (default)
   -n, --names     search file names
   -b, --both      search both, same as -c -n (name search also finds directories)
@@ -1439,8 +1441,9 @@ fn parse_end(line: &str) -> Option<Msg> {
 /// A search result with the file's size and modification time (for sorting).
 fn found(path: String, hits: u64, name_match: bool) -> Msg {
     let meta = fs::metadata(&path).ok();
-    let size = meta.as_ref().map_or(0, |m| m.len());
     let dir = meta.as_ref().is_some_and(|m| m.is_dir());
+    // A directory's own size is filesystem bookkeeping; 0 keeps folders together when sorting.
+    let size = if dir { 0 } else { meta.as_ref().map_or(0, |m| m.len()) };
     let modified = meta.and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
     Msg::Found(FileHit { path, hits, name_match, dir, size, modified })
 }
@@ -1511,9 +1514,9 @@ fn parse_preview(line: &str) -> Option<Msg> {
     Some(Msg::Preview(PreviewLine { number: data["line_number"].as_u64(), text, hits }))
 }
 
-/// A line's raw bytes as display text: control chars become spaces, bytes that aren't UTF-8 are
-/// read as Latin-1 (the usual culprit). Also returns where each byte offset ends up in the text,
-/// for the hit ranges.
+/// A line's raw bytes as display text: tabs go to the next stop, other control chars become
+/// spaces, bytes that aren't UTF-8 are read as Latin-1 (the usual culprit). Also returns where
+/// each byte offset ends up in the text, for the hit ranges.
 fn line_text(bytes: &[u8]) -> (String, Vec<usize>) {
     let mut end = bytes.len();
     while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r') {
@@ -1521,14 +1524,24 @@ fn line_text(bytes: &[u8]) -> (String, Vec<usize>) {
     }
     let mut text = String::with_capacity(end);
     let mut offsets = Vec::with_capacity(bytes.len() + 1);
+    let mut col = 0; // display column, for tab stops
     for chunk in bytes[..end].utf8_chunks() {
         for c in chunk.valid().chars() {
             offsets.extend(std::iter::repeat_n(text.len(), c.len_utf8()));
-            text.push(if c.is_ascii_control() { ' ' } else { c });
+            if c == '\t' {
+                let n = TAB_WIDTH - col % TAB_WIDTH;
+                text.extend(std::iter::repeat_n(' ', n));
+                col += n;
+            } else {
+                let c = if c.is_ascii_control() { ' ' } else { c };
+                text.push(c);
+                col += c.width().unwrap_or(0);
+            }
         }
         for &b in chunk.invalid() {
             offsets.push(text.len());
             text.push(if b >= 0xA0 { char::from(b) } else { '?' });
+            col += 1;
         }
     }
     offsets.resize(bytes.len() + 1, text.len()); // the trimmed line end, and one past it
@@ -1558,11 +1571,24 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 /// The query as a regex, with smart case like rga: case-insensitive unless it has uppercase.
-// ponytail: escapes like \W count as uppercase here (rg ignores them); fine until it bites.
 fn name_regex(query: &str) -> Result<Regex, regex::Error> {
-    RegexBuilder::new(query)
-        .case_insensitive(!query.chars().any(char::is_uppercase))
-        .build()
+    RegexBuilder::new(query).case_insensitive(!has_uppercase(query)).build()
+}
+
+/// An uppercase letter outside escapes, as rg's smart case sees it: `\S`, `\W`, `\pL` and
+/// `\p{Lu}` don't count, `\\A` does (the backslash is escaped, the A is a literal).
+fn has_uppercase(regex: &str) -> bool {
+    let mut chars = regex.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if matches!(chars.next(), Some('p' | 'P')) && chars.next() == Some('{') {
+                chars.find(|&c| c == '}');
+            }
+        } else if c.is_uppercase() {
+            return true;
+        }
+    }
+    false
 }
 
 /// A path to pass to a program without `--`: `-x.pdf` would read as an option, `./-x.pdf` doesn't.
@@ -1729,7 +1755,7 @@ struct Args {
 fn parse_args() -> Args {
     let (mut contents, mut names) = (false, false); // -c and -n add up
     let mut theme = None; // from --theme
-    // --sort replaces the remembered order (including its direction); -r reverses either.
+    // --sort replaces the remembered order (including its direction); -r flips either.
     let (mut sort, mut reverse) = load_config("sort").as_deref().and_then(parse_sort).unwrap_or((Sort::Hits, false));
     let mut cli_reverse = false;
     let (mut all, mut fixed) = (false, false);
@@ -1779,7 +1805,7 @@ fn parse_args() -> Args {
         (false, true) => Mode::Names,
         _ => Mode::Contents,
     };
-    Args { mode, query: words.join(" "), theme, sort, reverse: reverse || cli_reverse, all, fixed }
+    Args { mode, query: words.join(" "), theme, sort, reverse: reverse != cli_reverse, all, fixed }
 }
 
 /// Set by SIGTERM or SIGINT: quit through the normal path, which restores the terminal.
@@ -1903,7 +1929,8 @@ mod tests {
     fn parses_preview_lines() {
         let m = r#"{"type":"match","data":{"path":{"text":"c.txt"},"lines":{"text":"l6 hello\tx\n"},"line_number":6,"absolute_offset":21,"submatches":[{"match":{"text":"hello"},"start":3,"end":8}]}}"#;
         let Some(Msg::Preview(l)) = parse_preview(m) else { panic!("no preview line") };
-        assert_eq!((l.number, l.text.as_str(), l.hits), (Some(6), "l6 hello x", vec![(3, 8)]));
+        assert_eq!((l.number, l.text.as_str(), l.hits), (Some(6), "l6 hello    x", vec![(3, 8)])); // tab to col 12
+        assert_eq!(line_text(b"a\tb\xc3\xbc\tc").0, "a   bü  c"); // stops count columns, not bytes
         let empty = r#"{"type":"match","data":{"path":{"text":"c.txt"},"lines":{"text":"l1\n"},"line_number":1,"absolute_offset":0,"submatches":[{"match":{"text":""},"start":0,"end":0}]}}"#;
         let Some(Msg::Preview(l)) = parse_preview(empty) else { panic!("no preview line") };
         assert!(l.hits.is_empty());
@@ -1934,6 +1961,9 @@ mod tests {
         assert!(!lower.is_match(basename("report/notes.md"))); // directory doesn't count
         assert!(!name_regex("Report").unwrap().is_match(basename("report.pdf")));
         assert!(name_regex("(").is_err());
+        // Escapes aren't uppercase, as in rga (checked): `\Dfoo` finds "xFOO".
+        assert!(name_regex(r"\Dfoo").unwrap().is_match("xFOO"));
+        assert!(!has_uppercase(r"\W\D\pL\p{Lu}x") && has_uppercase(r"\\A") && has_uppercase(r"\p{L}A"));
     }
 
     #[test]
@@ -2171,6 +2201,8 @@ mod tests {
         app.handle_mouse(click);
         assert!(app.message.is_none()); // not opened
         assert_eq!(app.last_click.as_ref().unwrap().1, "b.txt");
+        let Msg::Found(dir) = found(std::env::temp_dir().to_str().unwrap().into(), 0, true) else { unreachable!() };
+        assert_eq!((dir.dir, dir.size), (true, 0)); // folders sort as size 0
     }
 
     #[test]
