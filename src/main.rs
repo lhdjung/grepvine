@@ -28,6 +28,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(100);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
+/// Preview wait while results stream in and re-sort, so the top row changing doesn't restart it.
+const PREVIEW_SETTLE: Duration = Duration::from_millis(300);
+/// How long notes like "opened x" stay in the footer (errors stay until the next search).
+const MESSAGE_TIME: Duration = Duration::from_secs(3);
 /// Max matching lines rga returns for one preview.
 const PREVIEW_MAX_MATCHES: &str = "300";
 /// Max files listed in a directory's preview.
@@ -39,14 +43,14 @@ usage: grepvine [-c|--contents] [-n|--names] [-b|--both] [--] [query...]
   -c, --contents  search file contents (default)
   -n, --names     search file names
   -b, --both      search both, same as -c -n (name search also finds directories)
-A query ending in / finds directories only by name, e.g. plan/ (/ alone: all of them).
   -a, --all       include ignored and hidden files (.git stays out)
   --sort KEY      hits (default), name, path, type, modified or size
   -r, --reverse   reverse the sort order
   --theme NAME    grape (default), lagoon, vintage or brass (also $GREPVINE_THEME)
+A query ending in / finds directories only by name, e.g. plan/ (/ alone: all of them).
 In the TUI, Tab / Shift-Tab (or a click) switch modes, Ctrl-O toggles --all,
-Ctrl-S cycles the sort order, Ctrl-R reverses it, and Ctrl-T cycles themes. Sort order and theme are remembered
-in ~/.config/grepvine/.";
+Ctrl-S cycles the sort order, Ctrl-R reverses it, and Ctrl-T cycles themes.
+Sort order and theme are remembered in ~/.config/grepvine/.";
 
 /// Colors by role. Truecolor; downsampled to xterm-256 where COLORTERM doesn't say truecolor.
 #[derive(Clone, Copy)]
@@ -127,10 +131,23 @@ const INK: Color = rgb(0x1C1B22); // text on light pills
 const RED: Color = rgb(0xFF6B6B); // errors
 
 /// Nearest xterm-256 color-cube entry, for terminals without truecolor.
+/// The grey ramp (232–255) is used where it's closer, so dark tints don't turn into navy or olive.
 fn to_256(c: Color) -> Color {
     let Color::Rgb(r, g, b) = c else { return c };
+    const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
     let q = |v: u8| if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 };
-    Color::Indexed(16 + 36 * q(r) + 6 * q(g) + q(b))
+    let (qr, qg, qb) = (q(r), q(g), q(b));
+    let dist = |(x, y, z): (i32, i32, i32)| {
+        (x - r as i32).pow(2) + (y - g as i32).pow(2) + (z - b as i32).pow(2)
+    };
+    let cube = (LEVELS[qr as usize], LEVELS[qg as usize], LEVELS[qb as usize]);
+    let grey = ((r as i32 + g as i32 + b as i32) / 3 - 3).clamp(0, 230) / 10; // levels 8, 18, …, 238
+    let level = 8 + 10 * grey;
+    if dist((level, level, level)) < dist(cube) {
+        Color::Indexed(232 + grey as u8)
+    } else {
+        Color::Indexed(16 + 36 * qr + 6 * qg + qb)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -215,6 +232,8 @@ enum Msg {
     Found(FileHit),
     Preview(PreviewLine),
     Info(String),
+    /// What rga said on stderr (see `telling_line`).
+    Error(String),
     Done,
 }
 
@@ -273,8 +292,12 @@ struct App {
     /// Search processes of the current search that haven't finished yet.
     pending: usize,
     search_due: Option<Instant>,
-    message: Option<(String, Color)>,
+    /// rga's error for the current search, shown if it finds nothing.
+    search_error: Option<String>,
+    /// Footer message: text, color, and when it was shown if it's a note that expires.
+    message: Option<(String, Color, Option<Instant>)>,
     preview_id: u64,
+    preview_error: Option<String>,
     preview_path: Option<String>,
     preview_due: Option<Instant>,
     preview_proc: Option<Group>,
@@ -324,8 +347,10 @@ impl App {
             searches: Vec::new(),
             pending: 0,
             search_due: None,
+            search_error: None,
             message: None,
             preview_id: 0,
+            preview_error: None,
             preview_path: None,
             preview_due: None,
             preview_proc: None,
@@ -357,6 +382,25 @@ impl App {
         self.list.selected().and_then(|i| self.files.get(i))
     }
 
+    /// A note in the footer that goes away after MESSAGE_TIME.
+    fn notify(&mut self, text: String) {
+        self.message = Some((text, THEMES[self.theme].accent, Some(Instant::now())));
+    }
+
+    /// An error in the footer; stays until the next search.
+    fn error(&mut self, text: String) {
+        self.message = Some((text, RED, None));
+    }
+
+    /// Clears an expired note; true if it did (the footer needs a redraw).
+    fn expire_message(&mut self) -> bool {
+        let expired = self.message.as_ref().is_some_and(|m| m.2.is_some_and(|t| t.elapsed() >= MESSAGE_TIME));
+        if expired {
+            self.message = None;
+        }
+        expired
+    }
+
     fn start_search(&mut self) {
         self.searches.clear(); // kills the previous search
         self.search_due = None; // e.g. Tab right after typing: this search covers the typing
@@ -368,6 +412,7 @@ impl App {
         self.list.select(None);
         self.touched = false;
         self.message = None;
+        self.search_error = None;
         self.preview_path = None;
         self.start_preview(); // clears it, as nothing is selected
         if self.query.is_empty() {
@@ -381,7 +426,7 @@ impl App {
             Ok(re) => re,
             Err(e) => {
                 let msg = e.to_string();
-                self.message = Some((msg.lines().last().unwrap_or(&msg).to_string(), RED));
+                self.error(msg.lines().last().unwrap_or(&msg).to_string());
                 return;
             }
         };
@@ -419,25 +464,39 @@ impl App {
         mut cmd: Command,
         mut parse: impl FnMut(&str) -> I + Send + 'static,
     ) -> Option<Group> {
+        // rga's stderr says why a search or preview came up empty; rg's only lists unreadable dirs.
+        let rga = cmd.get_program() == "rga";
         let spawned = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if rga { Stdio::piped() } else { Stdio::null() })
             .process_group(0)
             .spawn();
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
-                let prog = cmd.get_program().to_string_lossy();
-                self.message = Some((format!("failed to run {prog}: {e}"), RED));
+                let prog = cmd.get_program().to_string_lossy().into_owned();
+                self.error(format!("failed to run {prog}: {e}"));
                 return None;
             }
         };
+        if let Some(stderr) = child.stderr.take() {
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                if let Some(line) = telling_line(BufReader::new(stderr)) {
+                    let _ = tx.send((id, Msg::Error(format!("rga: {line}"))));
+                }
+            });
+        }
         let stdout = child.stdout.take().expect("stdout is piped");
         let tx = self.tx.clone();
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                for msg in parse(&line) {
+            // A line that isn't UTF-8 is skipped, not the end of the output (only `rg --files`
+            // prints raw bytes). ponytail: so non-UTF-8 file names aren't found by name; that
+            // needs byte paths throughout.
+            for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+                let Ok(line) = std::str::from_utf8(&line) else { continue };
+                for msg in parse(line) {
                     let done = matches!(msg, Msg::Done);
                     if tx.send((id, msg)).is_err() || done {
                         return;
@@ -449,21 +508,26 @@ impl App {
         Some(Group::new(child))
     }
 
-    /// Starts a new preview once the selection has rested for PREVIEW_DEBOUNCE.
-    fn sync_preview(&mut self) {
+    /// Starts a new preview once the selection has rested for PREVIEW_DEBOUNCE (PREVIEW_SETTLE
+    /// while results stream in and the untouched top row keeps changing). True if it started one.
+    fn sync_preview(&mut self) -> bool {
         if self.selected().map(|f| &f.path) != self.preview_path.as_ref() {
             self.preview_path = self.selected().map(|f| f.path.clone());
             self.preview_due = Some(Instant::now());
         }
-        if self.preview_due.is_some_and(|t| t.elapsed() >= PREVIEW_DEBOUNCE) {
+        let wait = if self.touched || self.pending == 0 { PREVIEW_DEBOUNCE } else { PREVIEW_SETTLE };
+        let due = self.preview_due.is_some_and(|t| t.elapsed() >= wait);
+        if due {
             self.start_preview();
         }
+        due
     }
 
     fn start_preview(&mut self) {
         self.preview_due = None;
         self.preview_proc = None;
         self.preview_id = self.new_id();
+        self.preview_error = None;
         self.preview.clear();
         self.preview_scroll = 0;
         self.preview_loading = false;
@@ -507,22 +571,27 @@ impl App {
         });
     }
 
-    fn receive(&mut self) {
-        let mut new_files = false;
+    /// Takes in what the jobs sent. True if anything changed (the screen needs a redraw).
+    fn receive(&mut self) -> bool {
+        let (mut changed, mut new_files) = (false, false);
         while let Ok((id, msg)) = self.rx.try_recv() {
             if id == self.search_id {
+                changed = true;
                 match msg {
                     Msg::Found(hit) => {
                         self.add(hit);
                         new_files = true;
                     }
                     Msg::Done => self.pending -= 1,
+                    Msg::Error(e) => self.search_error = Some(e),
                     _ => {}
                 }
             } else if id == self.preview_id {
+                changed = true;
                 match msg {
                     Msg::Preview(line) => self.preview.push(line),
                     Msg::Info(info) => self.info = info,
+                    Msg::Error(e) => self.preview_error = Some(e),
                     Msg::Done => {
                         self.preview_loading = false;
                         if self.info.is_empty() && self.selected().is_some_and(|f| f.dir) {
@@ -534,12 +603,23 @@ impl App {
                 }
             }
         }
+        // A search that found nothing because rga failed (e.g. pdftotext missing): say why.
+        // The error may arrive after Done, so this is checked on every call.
+        if self.pending == 0
+            && self.files.is_empty()
+            && let Some(e) = self.search_error.take()
+        {
+            self.error(e);
+            changed = true;
+        }
         // New results are appended unsorted. With many results a full sort per frame would make
         // typing lag, so while a search runs, re-sort only after 4x the last sort's cost.
         self.unsorted |= new_files;
         if self.unsorted && (self.pending == 0 || self.sorted_at.elapsed() >= self.sort_cost * 4) {
             self.sort_files();
+            changed = true;
         }
+        changed
     }
 
     /// Adds a result, merging name and content hits for the same file.
@@ -593,7 +673,7 @@ impl App {
         self.cache = Default::default(); // cached results were found with the other setting
         self.start_search();
         let what = if self.all { "including" } else { "skipping" };
-        self.message = Some((format!("{what} ignored and hidden files · ctrl-o"), THEMES[self.theme].accent));
+        self.notify(format!("{what} ignored and hidden files · ctrl-o"));
     }
 
     fn cycle_sort(&mut self) {
@@ -643,6 +723,7 @@ impl App {
         self.search_due = None; // the query is the cached one, nothing left to search
         self.search_id = self.new_id();
         self.pending = 0;
+        self.search_error = None;
         self.searched = c.query;
         self.files = c.files;
         self.touched = c.selected.is_some();
@@ -710,14 +791,14 @@ impl App {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
-        self.message = Some(match spawned {
+        match spawned {
             Ok(mut child) => {
                 thread::spawn(move || child.wait()); // reap it without blocking the UI
                 let via = if target.starts_with("obsidian:") { " in Obsidian" } else { "" };
-                (format!("opened {}{via}", basename(&path)), THEMES[self.theme].accent)
+                self.notify(format!("opened {}{via}", basename(&path)));
             }
-            Err(e) => (format!("failed to run {opener}: {e}"), RED),
-        });
+            Err(e) => self.error(format!("failed to run {opener}: {e}")),
+        }
     }
 
     /// Returns true to quit.
@@ -746,8 +827,7 @@ impl App {
                 self.theme = (self.theme + 1) % THEMES.len();
                 let name = THEMES[self.theme].name;
                 save_config("theme", name);
-                let msg = format!("theme: {name} · ctrl-t for next");
-                self.message = Some((msg, THEMES[self.theme].accent));
+                self.notify(format!("theme: {name} · ctrl-t for next"));
             }
             KeyCode::Char('s') if ctrl => self.cycle_sort(),
             KeyCode::Char('o') if ctrl => self.toggle_all(),
@@ -857,25 +937,21 @@ impl App {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        // Mode menu on the right, with its key hint right next to it.
-        let mut menu = Vec::new();
+        // Mode menu on the right, with its key hint right next to it. Click areas are measured
+        // from the spans: (x within the menu, width).
+        let mut menu: Vec<Span> = Vec::new();
+        let at = |menu: &[Span], s: &Span| (menu.iter().map(|s| s.width() as u16).sum::<u16>(), s.width() as u16);
         let mut offsets = Vec::new();
-        let mut x = 0;
         for m in MODES {
             let label = format!(" {} ", m.label());
-            offsets.push((x, label.len() as u16, m));
-            x += label.len() as u16 + 1;
-            menu.push(if m == self.mode {
-                label.fg(INK).bg(t.accent).bold()
-            } else {
-                label.fg(t.secondary)
-            });
-            menu.push(Span::raw(" "));
+            let pill = if m == self.mode { label.fg(INK).bg(t.accent).bold() } else { label.fg(t.secondary) };
+            offsets.push((at(&menu, &pill), m));
+            menu.extend([pill, Span::raw(" ")]);
         }
         menu.extend([" ⇆ ".fg(t.muted), "tab".fg(t.accent).bold(), "   ".into()]);
-        let all_x = x + 9; // past " ⇆ tab   "
-        menu.push(if self.all { " ✓ all files ".fg(INK).bg(t.accent).bold() } else { " ○ all files ".fg(t.secondary) });
-        menu.extend([" ".into(), "^o".fg(t.accent).bold()]);
+        let all = if self.all { " ✓ all files ".fg(INK).bg(t.accent).bold() } else { " ○ all files ".fg(t.secondary) };
+        let (all_x, all_w) = at(&menu, &all);
+        menu.extend([all, " ".into(), "^o".fg(t.accent).bold()]);
         let menu = Line::from(menu);
         let [prompt_area, query_area, menu_area] = Layout::horizontal([
             Constraint::Length(2),
@@ -885,9 +961,9 @@ impl App {
         .areas(inner);
         self.pills = offsets
             .into_iter()
-            .map(|(x, w, m)| (Rect::new(menu_area.x + 2 + x, menu_area.y, w, 1), m))
+            .map(|((x, w), m)| (Rect::new(menu_area.x + 2 + x, menu_area.y, w, 1), m))
             .collect();
-        self.all_rect = Rect::new(menu_area.x + 2 + all_x, menu_area.y, 13, 1);
+        self.all_rect = Rect::new(menu_area.x + 2 + all_x, menu_area.y, all_w, 1);
         frame.render_widget(menu.right_aligned(), menu_area);
 
         frame.render_widget("❯ ".fg(t.accent).bold(), prompt_area);
@@ -937,8 +1013,10 @@ impl App {
         }
 
         let show_hits = self.mode.contents();
+        // Hit count column: at least 4 wide, wider if a count needs it (keeps the rows aligned).
+        let hits_w = if show_hits { self.files.iter().map(|f| f.hits).max().unwrap_or(0).to_string().len().max(4) } else { 0 };
         // Room for the path: minus selection marker, badge and hit count.
-        let room = (self.list_inner.width as usize).saturating_sub(2 + 6 + if show_hits { 5 } else { 0 });
+        let room = (self.list_inner.width as usize).saturating_sub(2 + 6 + if show_hits { hits_w + 1 } else { 0 });
         let selected = self.list.selected();
         // Build only the visible rows (a full list of 100k+ items per frame is slow), scrolling
         // like List would: just enough to keep the selection in view.
@@ -954,7 +1032,7 @@ impl App {
             let mut spans = vec![badge(f), Span::raw(" ")];
             if show_hits {
                 let hits = if f.hits > 0 { f.hits.to_string() } else { String::new() };
-                spans.push(format!("{hits:>4} ").fg(t.count));
+                spans.push(format!("{hits:>hits_w$} ").fg(t.count));
             }
             spans.push(fit_dir(dir, base, room).fg(t.muted));
             spans.push(if f.name_match { base.fg(t.hit).bold() } else { Span::raw(base) });
@@ -1000,7 +1078,10 @@ impl App {
             lines.push(Line::from(spans));
         }
         if lines.is_empty() && !self.preview_loading && self.selected().is_some() {
-            lines.push(Line::from("no text preview".fg(t.secondary).italic()));
+            lines.push(match &self.preview_error {
+                Some(e) => Line::from(e.as_str().fg(RED)),
+                None => Line::from("no text preview".fg(t.secondary).italic()),
+            });
         }
         let name = self.selected().map_or("preview", |f| basename(&f.path));
         let mut block = panel(if self.dragging { t.accent } else { t.border }).title(pill(name, t.title_fg, t.title));
@@ -1021,7 +1102,7 @@ impl App {
         let t = THEMES[self.theme];
         // Key hints, or the latest message, on the right.
         let right = match &self.message {
-            Some((text, color)) => Line::from(pill(text, INK, *color)),
+            Some((text, color, _)) => Line::from(pill(text, INK, *color)),
             None => {
                 let keys = [("⏎", "open"), ("⇧←→", "resize"), ("pgup/dn", "scroll"), ("^t", "theme"), ("esc", "quit")];
                 let mut spans = Vec::new();
@@ -1158,6 +1239,25 @@ fn name_matches(re: &Regex, folders_only: bool, path: &str, seen: &mut HashSet<S
         out.push(found(path.to_string(), 0, true));
     }
     out
+}
+
+/// The most telling line of rga's stderr: the innermost "Caused by" entry (`2: Could not find
+/// executable "pdftotext".`), else the last line that isn't a separator or a JSON record.
+/// Streams, as a search over many broken files can print a lot.
+fn telling_line(stderr: impl BufRead) -> Option<String> {
+    let (mut cause, mut last) = (None, None);
+    for line in stderr.split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('{') || l.starts_with("---") {
+            continue;
+        }
+        match l.split_once(": ") {
+            Some((n, rest)) if n.parse::<u32>().is_ok() => cause = Some(rest.to_string()),
+            _ => last = Some(l.to_string()),
+        }
+    }
+    cause.or(last)
 }
 
 /// Turns an `rga --json` match/context record into a preview line.
@@ -1322,7 +1422,7 @@ fn human_size(bytes: u64) -> String {
 
 /// `obsidian://` URL for a Markdown note inside an Obsidian vault (a parent dir has `.obsidian/`).
 fn obsidian_url(path: &Path) -> Option<String> {
-    if path.extension()? != "md" {
+    if !path.extension()?.eq_ignore_ascii_case("md") {
         return None;
     }
     let abs = fs::canonicalize(path).ok()?;
@@ -1393,8 +1493,7 @@ struct Args {
 
 fn parse_args() -> Args {
     let (mut contents, mut names) = (false, false); // -c and -n add up
-    // Precedence: --theme, then $GREPVINE_THEME, then the last Ctrl-T choice.
-    let mut theme = std::env::var("GREPVINE_THEME").ok().or_else(|| load_config("theme")).unwrap_or_default();
+    let mut theme = None; // from --theme
     // --sort replaces the remembered order (including its direction); -r reverses either.
     let (mut sort, mut reverse) = load_config("sort").as_deref().and_then(parse_sort).unwrap_or((Sort::Hits, false));
     let mut cli_reverse = false;
@@ -1406,13 +1505,7 @@ fn parse_args() -> Args {
             "-c" | "--contents" => contents = true,
             "-n" | "--names" => names = true,
             "-b" | "--both" => (contents, names) = (true, true),
-            "--theme" => {
-                theme = args.next().unwrap_or_default();
-                if !THEMES.iter().any(|t| t.name == theme) {
-                    eprintln!("unknown theme: {theme}\n{USAGE}");
-                    std::process::exit(2);
-                }
-            }
+            "--theme" => theme = Some(("--theme", args.next().unwrap_or_default())),
             "--sort" => {
                 let key = args.next().unwrap_or_default();
                 sort = find_sort(&key).unwrap_or_else(|| {
@@ -1435,7 +1528,16 @@ fn parse_args() -> Args {
             _ => words.push(arg),
         }
     }
-    let theme = THEMES.iter().position(|t| t.name == theme.trim()).unwrap_or(0);
+    // Precedence: --theme, then $GREPVINE_THEME (both must name a theme), then the last Ctrl-T choice.
+    let find_theme = |name: &str| THEMES.iter().position(|t| t.name == name.trim());
+    let env_theme = std::env::var("GREPVINE_THEME").ok().filter(|v| !v.is_empty());
+    let theme = match theme.or(env_theme.map(|v| ("$GREPVINE_THEME", v))) {
+        Some((from, name)) => find_theme(&name).unwrap_or_else(|| {
+            eprintln!("unknown theme in {from}: {name}\n{USAGE}");
+            std::process::exit(2);
+        }),
+        None => load_config("theme").and_then(|name| find_theme(&name)).unwrap_or(0),
+    };
     let mode = match (contents, names) {
         (true, true) => Mode::Both,
         (false, true) => Mode::Names,
@@ -1473,16 +1575,22 @@ fn handle_quit_signals() {
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    // Draw only when something changed: an idle redraw every 30 ms costs CPU and tty traffic.
+    let mut dirty = true;
     loop {
         if QUIT.load(Ordering::Relaxed) {
             return Ok(());
         }
-        terminal.draw(|f| app.draw(f))?;
+        if dirty {
+            terminal.draw(|f| app.draw(f))?;
+            dirty = false;
+        }
 
         // Handle every pending event before the next draw (keeps pastes and drags snappy).
         let mut timeout = Duration::from_millis(30);
         while event::poll(timeout)? {
             timeout = Duration::ZERO;
+            dirty = true; // any event, including a resize
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if app.handle_key(key) {
@@ -1497,9 +1605,11 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 
         if app.search_due.is_some_and(|t| t.elapsed() >= SEARCH_DEBOUNCE) {
             app.start_search();
+            dirty = true;
         }
-        app.receive();
-        app.sync_preview();
+        dirty |= app.receive();
+        dirty |= app.sync_preview();
+        dirty |= app.expire_message();
     }
 }
 
@@ -1539,6 +1649,12 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Held by tests that run child processes: the quit-signal test kills every registered group.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn parses_end_records_only() {
         let end = r#"{"type":"end","data":{"path":{"text":"a.txt"},"binary_offset":null,"stats":{"elapsed":{"secs":0,"nanos":592791,"human":"0.000593s"},"searches":1,"searches_with_match":1,"bytes_searched":22,"bytes_printed":413,"matched_lines":2,"matches":2}}}"#;
@@ -1565,6 +1681,7 @@ mod tests {
 
     #[test]
     fn quit_signals_kill_the_children() {
+        let _serial = serial();
         use std::os::unix::process::ExitStatusExt;
         let child = Command::new("sleep").arg("10").process_group(0).spawn().unwrap();
         let mut group = Group::new(child);
@@ -1685,6 +1802,7 @@ mod tests {
 
     #[test]
     fn folder_preview_stops_at_the_limit() {
+        let _serial = serial();
         let root = std::env::temp_dir().join(format!("grepvine-dir-{}", std::process::id()));
         let preview = |files: usize| {
             let dir = root.join(files.to_string());
@@ -1716,6 +1834,72 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8)).unwrap();
         terminal.draw(|f| app.draw_preview(f, Rect::new(0, 0, 40, 8))).unwrap();
         assert_eq!(app.preview_scroll, 4); // 10 lines, 6 rows inside the borders
+    }
+
+    #[test]
+    fn lines_that_arent_utf8_are_skipped_not_the_end() {
+        let _serial = serial();
+        let mut app = App::new(String::new(), Mode::Names);
+        let mut cmd = Command::new("printf");
+        cmd.arg(r"a\n\377\nb\n"); // \377: a byte that isn't UTF-8, as in a Latin-1 file name
+        let _job = app.spawn(1, cmd, |l| Some(Msg::Info(l.to_string())));
+        let lines: Vec<String> = app
+            .rx
+            .iter()
+            .map_while(|(_, m)| if let Msg::Info(l) = m { Some(l) } else { None })
+            .collect();
+        assert_eq!(lines, ["a", "b"]);
+    }
+
+    #[test]
+    fn rga_errors_are_boiled_down_to_their_cause() {
+        let missing_tool = "rg: x.pdf: preprocessor command failed: '\"rga-preproc\" \"x.pdf\"':\n\
+            -------------------------------------------------------------------------------\n\
+            x.pdf adapter: poppler\nError: during preprocessing\n\nCaused by:\n    \
+            0: run_adapter(/a/x.pdf)\n    1: adapting /a/x.pdf via poppler failed\n    \
+            2: Could not find executable \"pdftotext\".\n\
+            -------------------------------------------------------------------------------\n\
+            {\"data\":{},\"type\":\"summary\"}\n";
+        assert_eq!(telling_line(missing_tool.as_bytes()).unwrap(), "Could not find executable \"pdftotext\".");
+        let regex = "regex parse error:\n    (?:a{2,1})\n        ^^^^^\nerror: invalid repetition count range\n";
+        assert_eq!(telling_line(regex.as_bytes()).unwrap(), "error: invalid repetition count range");
+        assert_eq!(telling_line(&b""[..]), None);
+    }
+
+    #[test]
+    fn errors_show_when_nothing_was_found_and_notes_expire() {
+        let mut app = App::new("q".into(), Mode::Contents);
+        (app.search_id, app.pending) = (7, 1);
+        app.tx.send((7, Msg::Done)).unwrap();
+        assert!(app.receive());
+        assert!(!app.receive()); // nothing new: no redraw
+        app.tx.send((7, Msg::Error("rga: Could not find executable".into()))).unwrap(); // after Done
+        assert!(app.receive());
+        assert_eq!(app.message.as_ref().unwrap().0, "rga: Could not find executable");
+        app.tx.send((8, Msg::Done)).unwrap(); // an old job's message
+        assert!(!app.receive());
+        assert!(!app.expire_message()); // errors stay
+        app.notify("opened x".into());
+        assert!(!app.expire_message());
+        app.message.as_mut().unwrap().2 = Instant::now().checked_sub(MESSAGE_TIME);
+        assert!(app.expire_message() && app.message.is_none());
+    }
+
+    #[test]
+    fn click_areas_cover_their_labels() {
+        for all in [false, true] {
+            let mut app = App::new(String::new(), Mode::Names);
+            app.all = all;
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            let text = |r: Rect| (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect::<String>();
+            assert_eq!(text(app.all_rect), if all { " ✓ all files " } else { " ○ all files " });
+            for &(r, m) in &app.pills {
+                assert_eq!(text(r), format!(" {} ", m.label()));
+            }
+            assert!(text(app.sort_rect).contains("hits"));
+        }
     }
 
     #[test]
@@ -1759,11 +1943,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("grepvine-test-{}", std::process::id()));
         fs::create_dir_all(root.join("vault/.obsidian")).unwrap();
         fs::create_dir_all(root.join("vault/sub dir")).unwrap();
-        for f in ["vault/sub dir/nöte.md", "vault/doc.pdf", "plain.md"] {
+        for f in ["vault/sub dir/nöte.md", "vault/Upper.MD", "vault/doc.pdf", "plain.md"] {
             fs::write(root.join(f), "x").unwrap();
         }
         let url = obsidian_url(&root.join("vault/sub dir/nöte.md")).unwrap();
         assert!(url.starts_with("obsidian://open?path=%2F") && url.ends_with("sub%20dir%2Fn%C3%B6te.md"));
+        assert!(obsidian_url(&root.join("vault/Upper.MD")).is_some());
         assert!(obsidian_url(&root.join("vault/doc.pdf")).is_none());
         assert!(obsidian_url(&root.join("plain.md")).is_none());
         fs::remove_dir_all(&root).unwrap();
@@ -1773,6 +1958,8 @@ mod tests {
     fn sizes_and_line_counts() {
         assert_eq!(to_256(rgb(0xFF8700)), Color::Indexed(208));
         assert_eq!(to_256(Color::Indexed(7)), Color::Indexed(7));
+        assert_eq!(to_256(rgb(0x808080)), Color::Indexed(244)); // grey ramp
+        assert_eq!(to_256(rgb(0x2E1F57)), Color::Indexed(237)); // grape's selection: dark grey, not navy
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(2_411_725), "2.3 MB");
         let f = std::env::temp_dir().join(format!("grepvine-lines-{}.txt", std::process::id()));

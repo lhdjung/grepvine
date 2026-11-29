@@ -8,7 +8,7 @@ grepvine is built on [ripgrep-all](https://github.com/phiresky/ripgrep-all) (`rg
 
 ## Install
 
-grepvine needs `rga` and `rg` on your PATH:
+grepvine runs on macOS and Linux (not Windows). It needs `rga` and `rg` on your PATH:
 
 ```sh
 brew install ripgrep-all ripgrep    # macOS
@@ -48,6 +48,8 @@ grepvine -n report        # search file names
 - **Which files:** like ripgrep, grepvine skips files listed in `.gitignore` and hidden files (names starting with a dot). Press Ctrl-O, click "all files", or start with `-a` to include them. `.git` folders always stay out.
 
 The preview shows up to 300 matches with 3 lines of context around each. For a file that only matched by name, it shows the start of the file. The bar at the bottom shows the file type, size, number of lines (text) or pages (PDF), and the path.
+
+If rga can't read a file, for example because `pdftotext` isn't installed, the preview says why. A search that finds nothing shows rga's error at the bottom.
 
 ## Opening files
 
