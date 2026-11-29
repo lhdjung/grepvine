@@ -92,3 +92,9 @@ Readline keys work everywhere: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Alt-B, Al
 - **Sorting:** by number of hits (default), name, path, type (folders first, then by extension), last modified (newest first) or size (largest first). The selection stays on its file when the order changes.
 - **Themes:** `grape` (deep purple, matches in red), `lagoon`, `vintage` and `brass`. In terminals without true color they're approximated with 256 colors.
 - **Remembered between runs:** the theme (Ctrl-T) and sort order (Ctrl-S, Ctrl-R), in `~/.config/grepvine/` (or `$XDG_CONFIG_HOME/grepvine/`). `--theme`, `$GREPVINE_THEME` and `--sort` override them for one run.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+grepvine runs `rga` and `rg` as separate programs and doesn't include their code; they keep their own licenses.
