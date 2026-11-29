@@ -26,7 +26,7 @@ cargo install --path .
 
 ```sh
 grepvine                  # start empty, then type
-grepvine invoice 2024     # start with a query
+grepvine "invoice 2024"   # start with a query
 grepvine -n report        # search file names
 ```
 
@@ -43,7 +43,7 @@ grepvine -n report        # search file names
 ## Searching
 
 - **What to search:** Contents, Names or Both, shown in the menu at the top right. Switch with Tab / Shift-Tab or a click. Results you switch away from are kept: switching back with the same query shows them again instantly.
-- **Queries** are regular expressions, as in ripgrep: `grape|wine`, `report.*2024`, `\bvine\b`. Matching ignores case unless the query has an uppercase letter.
+- **Queries** are regular expressions, as in ripgrep: `grape|wine`, `report.*2024`, `\bvine\b`. Matching ignores case unless the query has an uppercase letter. A space is just a character: `invoice 2024` finds that phrase, not files with both words.
 - **Name search** matches the file or folder name, not the folders above it. End the query with `/` to find only folders: `plan/` finds `plans/`, and `/` alone lists all folders. Selecting a folder previews the files inside it.
 - **Which files:** like ripgrep, grepvine skips files listed in `.gitignore` and hidden files (names starting with a dot). Press Ctrl-O, click "all files", or start with `-a` to include them. `.git` folders always stay out.
 

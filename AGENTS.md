@@ -28,7 +28,7 @@ Steps 1–8 of "Status" in `plans/ROADMAP.md` are done. Remaining items there ar
 
 ## Conventions
 
-- Minimal dependencies (currently ratatui, serde_json, regex, libc, unicode-width). Don't reimplement what rga already does.
+- Minimal dependencies (currently ratatui, serde_json, regex, libc, unicode-width). ratatui's `unstable-rendered-line-info` feature gives `Paragraph::line_count` (preview scroll limit); check it on ratatui upgrades. Don't reimplement what rga already does.
 - Startup time matters; no async runtime.
 - `cargo test` and `cargo clippy` must be clean. The TUI can be smoke-tested by driving the release binary through a pty (e.g. Python's `pty.fork()`; set a window size with `TIOCSWINSZ`, a 0×0 pty draws nothing; keep reading the pty or the app blocks on output): send keys, render with `pyte` (and PIL for a PNG to actually look at colors), check for no leftover `rga`/`rg` processes. Stub `open` on PATH so tests don't launch apps.
 - Requires `rga` and `rg` on PATH (`pdfinfo` optional, for PDF page counts); `main` checks PATH for them before starting the TUI (a few stat calls, unmeasurable). They are run, not bundled: rga needs external tools (pdftotext, pandoc) anyway, isn't built as a library, and is AGPL.

@@ -359,6 +359,7 @@ impl App {
 
     fn start_search(&mut self) {
         self.searches.clear(); // kills the previous search
+        self.search_due = None; // e.g. Tab right after typing: this search covers the typing
         self.search_id = self.new_id();
         self.pending = 0;
         self.searched = self.query.clone();
@@ -411,6 +412,7 @@ impl App {
     }
 
     /// Runs `cmd` and sends whatever `parse` picks out of its output lines, then `Done`.
+    /// A `Done` from `parse` ends the job early (the process dies of SIGPIPE).
     fn spawn<I: IntoIterator<Item = Msg>>(
         &mut self,
         id: u64,
@@ -436,7 +438,8 @@ impl App {
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 for msg in parse(&line) {
-                    if tx.send((id, msg)).is_err() {
+                    let done = matches!(msg, Msg::Done);
+                    if tx.send((id, msg)).is_err() || done {
                         return;
                     }
                 }
@@ -477,8 +480,11 @@ impl App {
             let mut n = 0u64;
             self.preview_proc = self.spawn(id, cmd, move |file| {
                 n += 1;
+                if n > PREVIEW_MAX_FILES as u64 {
+                    return vec![Msg::Info(format!("{PREVIEW_MAX_FILES}+ files")), Msg::Done];
+                }
                 let text = file.strip_prefix(&prefix).unwrap_or(file).to_string();
-                (n <= PREVIEW_MAX_FILES as u64).then(|| Msg::Preview(PreviewLine { number: Some(n), text, hits: vec![] }))
+                vec![Msg::Preview(PreviewLine { number: Some(n), text, hits: vec![] })]
             });
             self.preview_loading = self.preview_proc.is_some();
             return;
@@ -519,10 +525,9 @@ impl App {
                     Msg::Info(info) => self.info = info,
                     Msg::Done => {
                         self.preview_loading = false;
-                        if self.selected().is_some_and(|f| f.dir) {
-                            let n = self.preview.len();
-                            let more = if n >= PREVIEW_MAX_FILES { "+" } else { "" };
-                            self.info = format!("{n}{more} file{}", if n == 1 { "" } else { "s" });
+                        if self.info.is_empty() && self.selected().is_some_and(|f| f.dir) {
+                            let n = self.preview.len(); // else it's "1000+ files" already
+                            self.info = format!("{n} file{}", if n == 1 { "" } else { "s" });
                         }
                     }
                     _ => {}
@@ -635,6 +640,7 @@ impl App {
 
     fn restore(&mut self, c: Cached) {
         self.searches.clear();
+        self.search_due = None; // the query is the cached one, nothing left to search
         self.search_id = self.new_id();
         self.pending = 0;
         self.searched = c.query;
@@ -696,7 +702,7 @@ impl App {
     fn open_selected(&mut self) {
         let Some(f) = self.selected() else { return };
         let path = f.path.clone();
-        let target = obsidian_url(Path::new(&path)).unwrap_or_else(|| path.clone());
+        let target = obsidian_url(Path::new(&path)).unwrap_or_else(|| as_arg(&path));
         let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         let spawned = Command::new(opener)
             .arg(&target)
@@ -1001,11 +1007,14 @@ impl App {
         if self.preview_loading {
             block = block.title(Line::from("loading… ".fg(t.accent).italic()).right_aligned());
         }
-        let preview = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((self.preview_scroll, 0))
-            .block(block);
-        frame.render_widget(preview, area);
+        let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block);
+        if self.preview_scroll > 0 {
+            // Not past the end (line_count includes the borders but wants the inner width).
+            let rows = preview.line_count(area.width.saturating_sub(2));
+            let max = rows.saturating_sub(area.height as usize);
+            self.preview_scroll = self.preview_scroll.min(max.try_into().unwrap_or(u16::MAX));
+        }
+        frame.render_widget(preview.scroll((self.preview_scroll, 0)), area);
     }
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
@@ -1232,6 +1241,12 @@ fn name_regex(query: &str) -> Result<Regex, regex::Error> {
         .build()
 }
 
+/// A path to pass to a program without `--`: `-x.pdf` would read as an option, `./-x.pdf` doesn't.
+/// (rg's paths are relative, so only those can start with `-`.)
+fn as_arg(path: &str) -> String {
+    if path.starts_with('-') { format!("./{path}") } else { path.to_string() }
+}
+
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -1277,7 +1292,7 @@ fn file_info(path: &str) -> String {
 
 fn length(path: &str, size: u64) -> Option<String> {
     if extension(path) == "pdf" {
-        let out = Command::new("pdfinfo").arg(path).stderr(Stdio::null()).output().ok()?;
+        let out = Command::new("pdfinfo").arg(as_arg(path)).stderr(Stdio::null()).output().ok()?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let pages = stdout.lines().find_map(|l| l.strip_prefix("Pages:"))?.trim();
         return Some(format!("{pages} page{}", if pages == "1" { "" } else { "s" }));
@@ -1391,7 +1406,13 @@ fn parse_args() -> Args {
             "-c" | "--contents" => contents = true,
             "-n" | "--names" => names = true,
             "-b" | "--both" => (contents, names) = (true, true),
-            "--theme" => theme = args.next().unwrap_or_default(),
+            "--theme" => {
+                theme = args.next().unwrap_or_default();
+                if !THEMES.iter().any(|t| t.name == theme) {
+                    eprintln!("unknown theme: {theme}\n{USAGE}");
+                    std::process::exit(2);
+                }
+            }
             "--sort" => {
                 let key = args.next().unwrap_or_default();
                 sort = find_sort(&key).unwrap_or_else(|| {
@@ -1475,7 +1496,6 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
 
         if app.search_due.is_some_and(|t| t.elapsed() >= SEARCH_DEBOUNCE) {
-            app.search_due = None;
             app.start_search();
         }
         app.receive();
@@ -1658,6 +1678,44 @@ mod tests {
         app.set_mode(Mode::Contents);
         assert_eq!(app.files.len(), 2);
         assert_eq!(app.selected().unwrap().path, "b.txt");
+        app.insert('x'); // typing, then Tab within the debounce: one search, not two
+        app.set_mode(Mode::Names);
+        assert!(app.search_due.is_none());
+    }
+
+    #[test]
+    fn folder_preview_stops_at_the_limit() {
+        let root = std::env::temp_dir().join(format!("grepvine-dir-{}", std::process::id()));
+        let preview = |files: usize| {
+            let dir = root.join(files.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..files {
+                fs::write(dir.join(format!("{i}.txt")), "").unwrap();
+            }
+            let mut app = App::new("q".into(), Mode::Names);
+            let Msg::Found(hit) = found(dir.to_str().unwrap().into(), 0, true) else { unreachable!() };
+            app.add(hit);
+            app.list.select(Some(0));
+            app.start_preview();
+            let start = Instant::now();
+            while app.preview_loading && start.elapsed() < Duration::from_secs(10) {
+                app.receive();
+            }
+            (app.preview.len(), app.info)
+        };
+        assert_eq!(preview(PREVIEW_MAX_FILES), (PREVIEW_MAX_FILES, "1000 files".into()));
+        assert_eq!(preview(PREVIEW_MAX_FILES + 1), (PREVIEW_MAX_FILES, "1000+ files".into()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn preview_scrolls_no_further_than_its_end() {
+        let mut app = App::new("q".into(), Mode::Contents);
+        app.preview = (1..=10).map(|n| PreviewLine { number: Some(n), text: "x".into(), hits: vec![] }).collect();
+        app.preview_scroll = 100;
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8)).unwrap();
+        terminal.draw(|f| app.draw_preview(f, Rect::new(0, 0, 40, 8))).unwrap();
+        assert_eq!(app.preview_scroll, 4); // 10 lines, 6 rows inside the borders
     }
 
     #[test]
