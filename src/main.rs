@@ -239,6 +239,10 @@ struct App {
     list: ListState,
     /// The user moved the selection; keep it on that file while results stream in and get re-sorted.
     touched: bool,
+    /// Results arrived since the last sort; re-sorting waits for `sort_cost` (see `receive`).
+    unsorted: bool,
+    sorted_at: Instant,
+    sort_cost: Duration,
     sort: Sort,
     reverse: bool,
     /// Include ignored and hidden files (--all / Ctrl-O).
@@ -290,6 +294,9 @@ impl App {
             index: HashMap::new(),
             list: ListState::default(),
             touched: false,
+            unsorted: false,
+            sorted_at: Instant::now(),
+            sort_cost: Duration::ZERO,
             sort: Sort::Hits,
             reverse: false,
             all: false,
@@ -505,7 +512,10 @@ impl App {
                 }
             }
         }
-        if new_files {
+        // New results are appended unsorted. With many results a full sort per frame would make
+        // typing lag, so while a search runs, re-sort only after 4x the last sort's cost.
+        self.unsorted |= new_files;
+        if self.unsorted && (self.pending == 0 || self.sorted_at.elapsed() >= self.sort_cost * 4) {
             self.sort_files();
         }
     }
@@ -527,6 +537,7 @@ impl App {
 
     /// Applies the sort order. The selection stays on its file if the user moved it, else on top.
     fn sort_files(&mut self) {
+        let start = Instant::now();
         let keep = if self.touched { self.selected().map(|f| f.path.clone()) } else { None };
         let by_path = |a: &FileHit, b: &FileHit| a.path.cmp(&b.path);
         match self.sort {
@@ -547,10 +558,12 @@ impl App {
         if self.reverse {
             self.files.reverse();
         }
-        // ponytail: rebuilds the index on every batch of results; fine for thousands of files.
+        // ponytail: full re-sort + index rebuild (throttled while streaming, ~90 ms for 200k names);
+        // merge sorted batches into the list if that ever matters.
         self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
         let at = keep.and_then(|p| self.index.get(&p).copied()).unwrap_or(0);
         self.list.select((!self.files.is_empty()).then_some(at));
+        (self.unsorted, self.sorted_at, self.sort_cost) = (false, Instant::now(), start.elapsed());
     }
 
     fn toggle_all(&mut self) {
@@ -861,12 +874,15 @@ impl App {
     fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
         let n = self.files.len();
-        let mut title = vec![pill(&format!("{n} file{}", if n == 1 { "" } else { "s" }), t.title_fg, t.title)];
+        let mut title = vec![pill(&format!("{n} result{}", if n == 1 { "" } else { "s" }), t.title_fg, t.title)];
         if self.pending > 0 {
             title.push(" searching…".fg(t.accent).italic());
         }
+        // The word "sort" goes first when the title gets crowded (e.g. a long count + "searching…").
+        let room = (area.width as usize).saturating_sub(Line::from(title.clone()).width() + 14);
+        let prefix = if self.sort.label().len() + if self.reverse { 4 } else { 0 } <= room { " sort " } else { " " };
         let sort = Line::from(vec![
-            " sort ".fg(t.muted),
+            prefix.fg(t.muted),
             self.sort.label().fg(t.secondary).bold(),
             if self.reverse { " rev".fg(t.accent).bold() } else { "".into() },
             " ^s ".fg(t.accent),
@@ -895,7 +911,16 @@ impl App {
         // Room for the path: minus selection marker, badge and hit count.
         let room = (self.list_inner.width as usize).saturating_sub(2 + 6 + if show_hits { 5 } else { 0 });
         let selected = self.list.selected();
-        let items = self.files.iter().enumerate().map(|(i, f)| {
+        // Build only the visible rows (a full list of 100k+ items per frame is slow), scrolling
+        // like List would: just enough to keep the selection in view.
+        let height = self.list_inner.height as usize;
+        let mut offset = self.list.offset();
+        if let Some(sel) = selected {
+            offset = offset.min(sel).max((sel + 1).saturating_sub(height));
+        }
+        let offset = offset.min(n.saturating_sub(height));
+        let end = (offset + height).min(n);
+        let items = self.files[offset..end].iter().zip(offset..).map(|(f, i)| {
             let (dir, base) = f.path.split_at(f.path.len() - basename(&f.path).len());
             let mut spans = vec![badge(f), Span::raw(" ")];
             if show_hits {
@@ -915,7 +940,10 @@ impl App {
             .block(block)
             .highlight_symbol(Line::from("┃ ".fg(t.accent)))
             .highlight_spacing(HighlightSpacing::Always);
-        frame.render_stateful_widget(list, area, &mut self.list);
+        let mut visible = ListState::default().with_selected(selected.map(|i| i - offset));
+        frame.render_stateful_widget(list, area, &mut visible);
+        *self.list.offset_mut() = offset; // used by mouse clicks
+
     }
 
     fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
