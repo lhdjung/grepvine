@@ -21,7 +21,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, HighlightSpacing, List, ListItem, ListState, Padding, Paragraph, Wrap,
+    Block, BorderType, Clear, HighlightSpacing, List, ListItem, ListState, Padding, Paragraph,
 };
 use ratatui::{DefaultTerminal, Frame};
 use regex::{Regex, RegexBuilder};
@@ -56,12 +56,16 @@ usage: grepvine [options] [--] [query...]
   -b, --both      search both, same as -c -n (name search also finds directories)
   -a, --all       include ignored and hidden files (.git stays out)
   -F, --fixed-strings  match the query as plain text, not as a regex
+  -g, --glob GLOB search only files matching GLOB, e.g. '*.pdf' ('!*.log' skips files;
+                  several go in one argument, separated by spaces, or in several -g)
   --sort KEY      hits (default), name, path, type, modified or size
   -r, --reverse   reverse the sort order
   --theme NAME    grape (default), lagoon, vintage or brass (also $GREPVINE_THEME)
 A query ending in / finds directories only by name, e.g. plan/ (/ alone: all of them).
-In the TUI, Tab / Shift-Tab (or a click) switch modes, Ctrl-O toggles --all, Ctrl-L toggles -F,
-Ctrl-F filters the results, Shift-Up/Down jump between hits in the preview,
+In the TUI, Ctrl-C stops a running search (again: quits), Ctrl-X lists the files rga couldn't read,
+Tab / Shift-Tab (or a click) switch modes, Ctrl-O toggles --all, Ctrl-L toggles -F,
+Ctrl-G edits the file patterns (-g), Ctrl-F filters the results,
+Shift-Up/Down jump between hits in the preview,
 Ctrl-S cycles the sort order, Ctrl-R reverses it, and Ctrl-T cycles themes.
 Sort order and theme are remembered in ~/.config/grepvine/.";
 
@@ -94,7 +98,7 @@ const THEMES: [Theme; 4] = [
         mark: (rgb(0xFF6B78), rgb(0x4C1430)),
         title: rgb(0x4A2A8A),
         title_fg: rgb(0xEFE6FF),
-        border: rgb(0x46377A),
+        border: rgb(0x7E6BC2),
         secondary: rgb(0xD2C8F5),
         muted: rgb(0x8C82B4),
         count: rgb(0xA99BE0),
@@ -107,7 +111,7 @@ const THEMES: [Theme; 4] = [
         mark: (INK, rgb(0xFDE68A)),
         title: rgb(0x2F5FA8),
         title_fg: rgb(0xEEF2FF),
-        border: rgb(0x3E5577),
+        border: rgb(0x5A93B4),
         secondary: rgb(0xBFD7F2),
         muted: rgb(0x7F98B5),
         count: rgb(0xFCD34D),
@@ -120,7 +124,7 @@ const THEMES: [Theme; 4] = [
         mark: (INK, rgb(0xFFD866)),
         title: rgb(0x8C3B4A),
         title_fg: rgb(0xFFE9DE),
-        border: rgb(0x6B4A4F),
+        border: rgb(0xB0705A),
         secondary: rgb(0xF2D3C4),
         muted: rgb(0xA88A85),
         count: rgb(0xFFD866),
@@ -133,7 +137,7 @@ const THEMES: [Theme; 4] = [
         mark: (INK, rgb(0xF4A261)),
         title: rgb(0x2A5D6B),
         title_fg: rgb(0xEAF4F4),
-        border: rgb(0x3D5A66),
+        border: rgb(0xA08A55),
         secondary: rgb(0xCDE3E3),
         muted: rgb(0x86A3AB),
         count: rgb(0xE9C46A),
@@ -189,6 +193,16 @@ impl Mode {
     fn names(self) -> bool {
         self != Mode::Contents
     }
+}
+
+/// The text field that gets the typing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Focus {
+    Query,
+    /// The list filter (Ctrl-F).
+    Filter,
+    /// The file patterns (Ctrl-G).
+    Globs,
 }
 
 /// A clickable part of the search bar.
@@ -253,8 +267,10 @@ enum Msg {
     Found(FileHit),
     Preview(PreviewLine),
     Info(String),
-    /// What rga said on stderr (see `telling_line`).
+    /// What rga said on stderr (see `read_errors`).
     Error(String),
+    /// Files rga couldn't read, with why.
+    Unread(Vec<(String, String)>),
     Done,
 }
 
@@ -285,9 +301,11 @@ impl Drop for Group {
 
 struct App {
     query: Input,
-    /// Fuzzy filter over the result paths (Ctrl-F); `filtering` while it has the focus.
+    /// Fuzzy filter over the result paths (Ctrl-F).
     filter: Input,
-    filtering: bool,
+    /// Globs that limit which files are searched (-g / Ctrl-G), separated by spaces.
+    globs: Input,
+    focus: Focus,
     /// Match the query as plain text, not as a regex (-F / Ctrl-L).
     fixed: bool,
     /// The query the current results belong to.
@@ -329,6 +347,18 @@ struct App {
     search_due: Option<Instant>,
     /// rga's error for the current search, shown if it finds nothing.
     search_error: Option<String>,
+    /// Why the query isn't a valid regex; shown in the list, with the search bar in red.
+    query_error: Option<String>,
+    /// Why rg rejected a file pattern; shown like `query_error`.
+    glob_error: Option<String>,
+    /// Files the search couldn't read, with why; listed over the panels by Ctrl-X (`show_unread`).
+    unread: Vec<(String, String)>,
+    show_unread: bool,
+    unread_scroll: u16,
+    /// The search was stopped (Ctrl-C), so the results may be incomplete.
+    stopped: bool,
+    /// Where the footer's message was drawn (a click on an error lists the unread files).
+    message_rect: Rect,
     /// Footer message: text, color, and when it was shown if it's a note that expires.
     message: Option<(String, Color, Option<Instant>)>,
     preview_id: u64,
@@ -366,7 +396,8 @@ impl App {
         Self {
             query: Input::new(query),
             filter: Input::default(),
-            filtering: false,
+            globs: Input::default(),
+            focus: Focus::Query,
             fixed: false,
             searched: String::new(),
             mode,
@@ -392,6 +423,13 @@ impl App {
             pending: 0,
             search_due: None,
             search_error: None,
+            query_error: None,
+            glob_error: None,
+            unread: Vec::new(),
+            show_unread: false,
+            unread_scroll: 0,
+            stopped: false,
+            message_rect: Rect::default(),
             message: None,
             preview_id: 0,
             preview_error: None,
@@ -462,6 +500,10 @@ impl App {
         self.touched = false;
         self.message = None;
         self.search_error = None;
+        self.query_error = None;
+        self.glob_error = None;
+        self.unread.clear();
+        self.stopped = false;
         self.preview_path = None;
         self.start_preview(); // clears it, as nothing is selected
         let query = self.query.text.clone();
@@ -477,7 +519,8 @@ impl App {
             Ok(re) => re,
             Err(e) => {
                 let msg = e.to_string();
-                self.error(msg.lines().last().unwrap_or(&msg).to_string());
+                let why = msg.lines().last().unwrap_or(&msg);
+                self.query_error = Some(why.strip_prefix("error: ").unwrap_or(why).to_string());
                 return;
             }
         };
@@ -533,12 +576,15 @@ impl App {
         });
     }
 
-    /// `rga` or `rg`, with `--all` and (for rga) `--fixed-strings` applied.
+    /// `rga` or `rg`, with `--all`, the file patterns and (for rga) `--fixed-strings` applied.
     fn command(&self, program: &str) -> Command {
         let mut cmd = Command::new(program);
         if self.all {
             cmd.args(["--no-ignore", "--hidden", "--glob=!.git"]);
         }
+        // Case-insensitive, as `*.pdf` should find `SCAN.PDF` too.
+        // ponytail: split on spaces, so a pattern can't contain one; `?` stands in for it.
+        cmd.args(self.globs.text.split_whitespace().map(|g| format!("--iglob={g}")));
         if self.fixed && program == "rga" {
             cmd.arg("--fixed-strings");
         }
@@ -553,12 +599,13 @@ impl App {
         mut cmd: Command,
         mut parse: impl FnMut(&str) -> I + Send + 'static,
     ) -> Option<Group> {
-        // rga's stderr says why a search or preview came up empty; rg's only lists unreadable dirs.
+        // rga's stderr says why a search or preview came up empty; rg's only matters for a bad
+        // file pattern (else it lists unreadable dirs).
         let rga = cmd.get_program() == "rga";
         let spawned = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(if rga { Stdio::piped() } else { Stdio::null() })
+            .stderr(Stdio::piped())
             .process_group(0)
             .spawn();
         let mut child = match spawned {
@@ -572,8 +619,14 @@ impl App {
         if let Some(stderr) = child.stderr.take() {
             let tx = self.tx.clone();
             thread::spawn(move || {
-                if let Some(line) = telling_line(BufReader::new(stderr)) {
-                    let _ = tx.send((id, Msg::Error(format!("rga: {line}"))));
+                let (line, unread) = read_errors(BufReader::new(stderr));
+                if rga && !unread.is_empty() {
+                    let _ = tx.send((id, Msg::Unread(unread))); // before the summary, which mentions them
+                }
+                match line {
+                    Some(line) if rga => _ = tx.send((id, Msg::Error(format!("rga: {line}")))),
+                    Some(line) if line.contains(GLOB_ERROR) => _ = tx.send((id, Msg::Error(line))),
+                    _ => {}
                 }
             });
         }
@@ -675,7 +728,14 @@ impl App {
                         new_files = true;
                     }
                     Msg::Done => self.pending -= 1,
-                    Msg::Error(e) => self.search_error = Some(e),
+                    Msg::Unread(files) => {
+                        self.unread.extend(files);
+                        self.unread.sort();
+                    }
+                    Msg::Error(e) => match glob_cause(&e) {
+                        Some(cause) => self.glob_error = Some(cause),
+                        None => self.search_error = Some(e),
+                    },
                     _ => {}
                 }
             } else if id == self.preview_id {
@@ -706,7 +766,7 @@ impl App {
         if self.pending == 0
             && let Some(e) = self.search_error.take()
         {
-            self.error(e);
+            self.error(if self.unread.is_empty() { e } else { format!("{e} · ^x lists them") });
             changed = true;
         }
         // New results are appended unsorted. With many results a full sort per frame would make
@@ -823,7 +883,7 @@ impl App {
     }
 
     fn set_mode(&mut self, mode: Mode) {
-        if self.pending == 0 && self.searched == self.query.text && !self.query.text.is_empty() {
+        if self.pending == 0 && !self.stopped && self.searched == self.query.text && !self.query.text.is_empty() {
             let selected = self.touched.then(|| self.selected().map(|f| f.path.clone())).flatten();
             let files = std::mem::take(&mut self.files);
             self.view.clear();
@@ -844,6 +904,8 @@ impl App {
         self.current.store(self.search_id, Ordering::Relaxed);
         self.pending = 0;
         self.search_error = None;
+        self.unread.clear(); // ponytail: not cached with the results; search again to see them
+        self.stopped = false;
         self.searched = c.query;
         self.files = c.files;
         self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
@@ -856,22 +918,54 @@ impl App {
         self.start_preview();
     }
 
+    /// Ctrl-C while searching: stop, keeping what was found so far.
+    fn stop_search(&mut self) {
+        self.searches.clear(); // kills them
+        self.walk = None; // an incomplete listing
+        self.search_due = None;
+        self.search_id = self.new_id(); // drops what they still send
+        self.current.store(self.search_id, Ordering::Relaxed); // stops `filter_listing`
+        self.pending = 0;
+        self.stopped = true;
+        self.notify("stopped searching · ctrl-c again quits".into());
+    }
+
+    /// Ctrl-X: list the files the search couldn't read.
+    fn toggle_unread(&mut self) {
+        if self.unread.is_empty() && !self.show_unread {
+            self.notify("no unreadable files in this search".into());
+        } else {
+            self.show_unread = !self.show_unread;
+            self.unread_scroll = 0;
+        }
+    }
+
     fn resize(&mut self, delta: i16) {
         self.split = (self.split as i16 + delta).clamp(SPLIT.1 as i16, SPLIT.2 as i16) as u16;
     }
 
-    /// The text field that has the focus: the query, or the list filter (Ctrl-F).
+    /// The text field that has the focus.
     fn input(&mut self) -> &mut Input {
-        if self.filtering { &mut self.filter } else { &mut self.query }
+        match self.focus {
+            Focus::Query => &mut self.query,
+            Focus::Filter => &mut self.filter,
+            Focus::Globs => &mut self.globs,
+        }
     }
 
     /// After the focused field's text changed: search again (debounced), or re-filter the list.
     fn edited(&mut self) {
-        if self.filtering {
-            let keep = self.touched.then(|| self.selected().map(|f| f.path.clone())).flatten();
-            self.rebuild_view(keep);
-        } else {
-            self.search_due = Some(Instant::now());
+        match self.focus {
+            Focus::Filter => {
+                let keep = self.touched.then(|| self.selected().map(|f| f.path.clone())).flatten();
+                self.rebuild_view(keep);
+            }
+            Focus::Globs => {
+                self.cache = Default::default(); // found in other files
+                self.listing = None;
+                self.search_due = Some(Instant::now());
+            }
+            Focus::Query => self.search_due = Some(Instant::now()),
         }
     }
 
@@ -884,16 +978,19 @@ impl App {
         self.edited();
     }
 
-    /// Ctrl-F: focus the list filter, or go back to the query (the filter stays applied).
-    fn toggle_filter(&mut self) {
-        self.filtering = !self.filtering;
+    /// Ctrl-F / Ctrl-G: focus the list filter or the file patterns, or go back to the query
+    /// (what's in the field stays applied).
+    fn toggle_focus(&mut self, field: Focus) {
+        self.focus = if self.focus == field { Focus::Query } else { field };
     }
 
-    /// Esc in the filter: clear it and go back to the query.
-    fn clear_filter(&mut self) {
-        self.filter = Input::default();
-        self.edited();
-        self.filtering = false;
+    /// Esc in the filter or the file patterns: clear it and go back to the query.
+    fn clear_field(&mut self) {
+        if !self.input().text.is_empty() {
+            *self.input() = Input::default();
+            self.edited();
+        }
+        self.focus = Focus::Query;
     }
 
     /// Ctrl-L: match the query as plain text (rg's -F) or as a regex.
@@ -908,13 +1005,8 @@ impl App {
     /// Shift-↓/↑: scrolls the preview to the next or previous hit line, a few rows below the top.
     fn jump_to_hit(&mut self, down: bool) {
         let width = self.preview_area.width.saturating_sub(2); // inside the borders
-        let (mut row, mut targets) = (0usize, Vec::new());
-        for (line, hit) in self.preview_lines() {
-            if hit {
-                targets.push(row.saturating_sub(HIT_MARGIN));
-            }
-            row += Paragraph::new(line).wrap(Wrap { trim: false }).line_count(width);
-        }
+        let rows = self.preview_rows(width as usize);
+        let targets: Vec<_> = (0..rows.len()).filter(|&i| rows[i].1).map(|i| i.saturating_sub(HIT_MARGIN)).collect();
         let now = self.preview_scroll as usize;
         let target = if down {
             targets.into_iter().find(|&t| t > now)
@@ -951,10 +1043,30 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if self.show_unread {
+            // The list of unread files scrolls; Esc closes it, and so does any other key, which
+            // then does what it always does.
+            let page = self.body.height / 2;
+            match key.code {
+                KeyCode::Down => self.unread_scroll = self.unread_scroll.saturating_add(1),
+                KeyCode::Up => self.unread_scroll = self.unread_scroll.saturating_sub(1),
+                KeyCode::PageDown => self.unread_scroll = self.unread_scroll.saturating_add(page),
+                KeyCode::PageUp => self.unread_scroll = self.unread_scroll.saturating_sub(page),
+                KeyCode::Esc => self.show_unread = false,
+                KeyCode::Char('x') if ctrl => self.show_unread = false,
+                _ => {
+                    self.show_unread = false;
+                    return self.handle_key(key);
+                }
+            }
+            return false;
+        }
         match key.code {
-            KeyCode::Esc if self.filtering => self.clear_filter(),
+            KeyCode::Esc if self.focus != Focus::Query => self.clear_field(),
             KeyCode::Esc => return true,
+            KeyCode::Char('c') if ctrl && self.pending > 0 => self.stop_search(),
             KeyCode::Char('c') if ctrl => return true,
+            KeyCode::Char('x') if ctrl => self.toggle_unread(),
             KeyCode::Enter => self.open_selected(),
             KeyCode::Down if shift => self.jump_to_hit(true),
             KeyCode::Up if shift => self.jump_to_hit(false),
@@ -973,7 +1085,8 @@ impl App {
             KeyCode::Char('s') if ctrl => self.cycle_sort(),
             KeyCode::Char('o') if ctrl => self.toggle_all(),
             KeyCode::Char('l') if ctrl => self.toggle_fixed(),
-            KeyCode::Char('f') if ctrl => self.toggle_filter(),
+            KeyCode::Char('f') if ctrl => self.toggle_focus(Focus::Filter),
+            KeyCode::Char('g') if ctrl => self.toggle_focus(Focus::Globs),
             KeyCode::Char('r') if ctrl => {
                 self.reverse = !self.reverse;
                 self.resort();
@@ -993,6 +1106,15 @@ impl App {
 
     fn handle_mouse(&mut self, m: MouseEvent) {
         let pos = Position::new(m.column, m.row);
+        if self.show_unread {
+            match m.kind {
+                MouseEventKind::ScrollDown => self.unread_scroll = self.unread_scroll.saturating_add(3),
+                MouseEventKind::ScrollUp => self.unread_scroll = self.unread_scroll.saturating_sub(3),
+                MouseEventKind::Down(_) => self.show_unread = false,
+                _ => {}
+            }
+            return;
+        }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let on_divider = self.body.contains(pos)
@@ -1008,6 +1130,8 @@ impl App {
                         Button::Fixed => self.toggle_fixed(),
                         Button::All => self.toggle_all(),
                     }
+                } else if self.message_rect.contains(pos) && !self.unread.is_empty() {
+                    self.toggle_unread();
                 } else if self.list_inner.contains(pos) {
                     let i = self.list.offset() + (m.row - self.list_inner.y) as usize;
                     if i < self.view.len() {
@@ -1051,7 +1175,10 @@ impl App {
         self.draw_search(frame, input);
         self.draw_list(frame, list_area);
         self.draw_preview(frame, preview_area);
-        self.draw_footer(frame, footer);
+        self.message_rect = self.draw_footer(frame, footer);
+        if self.show_unread {
+            self.draw_unread(frame, body);
+        }
         if !self.truecolor {
             for cell in &mut frame.buffer_mut().content {
                 (cell.fg, cell.bg) = (to_256(cell.fg), to_256(cell.bg));
@@ -1061,9 +1188,17 @@ impl App {
 
     fn draw_search(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
-        let block = panel(t.border).title(pill("grepvine", INK, t.accent)).padding(Padding::horizontal(1));
+        let bad = self.query_error.is_some();
+        let globs = self.field_title("^g", "files", &self.globs, self.focus == Focus::Globs, self.glob_error.is_some());
+        let globs_w = globs.width() as u16;
+        let block = panel(if bad { RED } else { t.border })
+            .title(pill("grepvine", INK, t.accent))
+            .title_bottom(globs)
+            .padding(Padding::horizontal(1));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        let example = "e.g. *.pdf !old/".fg(t.muted).italic();
+        draw_field(frame, area, globs_w, &self.globs, self.focus == Focus::Globs, example);
 
         // The menu on the right, as roomy as the query allows (see QUERY_ROOM).
         let avail = inner.width.saturating_sub(2); // right of the prompt
@@ -1090,14 +1225,14 @@ impl App {
         }
         frame.render_widget(Line::from(spans), menu_area);
 
-        frame.render_widget("❯ ".fg(t.accent).bold(), prompt_area);
+        frame.render_widget("❯ ".fg(if bad { RED } else { t.accent }).bold(), prompt_area);
         if self.query.text.is_empty() {
             frame.render_widget("type to search…".fg(t.muted).italic(), query_area);
         }
         let col = self.query.text[..self.query.cursor].width() as u16;
         let scroll = col.saturating_sub(query_area.width.saturating_sub(1));
         frame.render_widget(Paragraph::new(self.query.text.as_str()).scroll((0, scroll)), query_area);
-        if !self.filtering {
+        if self.focus == Focus::Query {
             frame.set_cursor_position((query_area.x + col - scroll, query_area.y));
         }
     }
@@ -1136,26 +1271,27 @@ impl App {
         let count = if self.filter.text.is_empty() { String::new() } else { format!("{shown} of ") };
         let mut title = vec![pill(&format!("{count}{n} result{}", if n == 1 { "" } else { "s" }), t.title_fg, t.title)];
         if self.pending > 0 {
-            title.push(" searching…".fg(t.accent).italic());
+            title.extend([" searching… ".fg(t.accent).italic(), "^c".fg(t.accent).bold(), " stops".fg(t.muted)]);
+        } else if self.stopped {
+            title.push(" stopped".fg(t.muted).italic());
         }
-        // The word "sort" goes first when the title gets crowded (e.g. a long count + "searching…").
-        let room = (area.width as usize).saturating_sub(Line::from(title.clone()).width() + 14);
-        let prefix = if self.sort.label().len() + if self.reverse { 4 } else { 0 } <= room { " sort " } else { " " };
-        let sort = Line::from(vec![
-            prefix.fg(t.muted),
-            self.sort.label().fg(t.secondary).bold(),
-            if self.reverse { " rev".fg(t.accent).bold() } else { "".into() },
-            " ^s ".fg(t.accent),
-        ]);
+        // When the title gets crowded (e.g. a long count + "searching…"), the word "sort" goes
+        // first, then the whole sort order: the count matters more.
+        let left = Line::from(title.clone()).width() + 4; // + corners and some border between
+        let sort = [" sort ", " "].into_iter().map(|prefix| {
+            Line::from(vec![
+                prefix.fg(t.muted),
+                self.sort.label().fg(t.secondary).bold(),
+                if self.reverse { " rev".fg(t.accent).bold() } else { "".into() },
+                " ^s ".fg(t.accent),
+            ])
+        });
+        let sort = sort.into_iter().find(|l| left + l.width() <= area.width as usize).unwrap_or_default();
         let w = sort.width() as u16;
-        self.sort_rect = Rect::new(area.right().saturating_sub(w + 1), area.y, w, 1);
+        self.sort_rect = if w == 0 { Rect::default() } else { Rect::new(area.right().saturating_sub(w + 1), area.y, w, 1) };
         // The filter field sits in the bottom border; its text is drawn last (see the end).
-        let field = self.filtering || !self.filter.text.is_empty();
-        let filter = if field {
-            Line::from(vec![" filter ".fg(t.muted), "❯ ".fg(t.accent).bold()])
-        } else {
-            Line::from(vec![" ^f ".fg(t.accent), "filter ".fg(t.muted)])
-        };
+        let filter = self.field_title("^f", "filter", &self.filter, self.focus == Focus::Filter, false);
+        let filter_w = filter.width() as u16;
         let block = panel(if self.dragging { t.accent } else { t.border })
             .title(Line::from(title))
             .title(sort.right_aligned())
@@ -1172,22 +1308,64 @@ impl App {
                 Line::from(vec![" by name, e.g. ".fg(t.muted), "plan/".fg(t.accent).bold()]),
             ];
             frame.render_widget(Paragraph::new(hint).block(block), area);
+        } else if let Some(lines) = self.empty_list_note() {
+            let rows: Vec<_> = lines.iter().flat_map(|l| wrap(l, self.list_inner.width as usize, 1)).collect();
+            frame.render_widget(Paragraph::new(rows).block(block), area);
         } else {
             self.draw_rows(frame, block, area);
         }
-        if field {
-            // Past "╰ filter ❯ ", up to one cell of border before the corner; scrolls like the query.
-            let x = area.x + 11;
-            let room = area.right().saturating_sub(x + 2);
-            let text = self.filter.text.as_str();
-            let col = text[..self.filter.cursor].width() as u16;
-            let scroll = col.saturating_sub(room.saturating_sub(1));
-            let w = (text.width() as u16 + 1 - scroll).min(room); // + a space before the border goes on
-            let y = area.bottom().saturating_sub(1);
-            frame.render_widget(Paragraph::new(format!("{text} ")).scroll((0, scroll)), Rect::new(x, y, w, 1));
-            if self.filtering {
-                frame.set_cursor_position((x + col - scroll, y));
-            }
+        draw_field(frame, area, filter_w, &self.filter, self.focus == Focus::Filter, "".into());
+    }
+
+    /// What the list says instead of results: why the query or a file pattern is invalid, or
+    /// that nothing was found, with what to try next.
+    fn empty_list_note(&self) -> Option<Vec<Line<'static>>> {
+        let t = THEMES[self.theme];
+        let key = |k: &'static str| k.fg(t.accent).bold();
+        let bad = self.query_error.as_ref().map(|e| ("regex", e, "^l", " searches for it as plain text."));
+        let bad = bad.or(self.glob_error.as_ref().map(|e| ("file pattern", e, "^g", " edits the file patterns.")));
+        if let Some((what, why, k, fix)) = bad {
+            return Some(vec![
+                Line::raw(""),
+                Line::from(format!(" Not a valid {what}:").fg(RED).bold()),
+                Line::from(format!(" {why}").fg(RED)),
+                Line::raw(""),
+                Line::from(vec![" ".into(), key(k), fix.fg(t.muted)]),
+            ]);
+        }
+        if !self.view.is_empty() || self.pending > 0 || self.searched != self.query.text {
+            return None;
+        }
+        if !self.files.is_empty() {
+            return Some(vec![Line::raw(""), " Nothing passes the filter.".fg(t.secondary).into()]);
+        }
+        if self.stopped {
+            return Some(vec![Line::raw(""), " Stopped before anything was found.".fg(t.secondary).into()]);
+        }
+        let mut lines = vec![Line::raw(""), " No matches.".fg(t.secondary).into(), Line::raw("")];
+        let globs = self.globs.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !globs.is_empty() {
+            lines.push(Line::from(vec![" ".into(), key("^g"), " limits the search to ".fg(t.muted), globs.fg(t.secondary).bold(), ".".fg(t.muted)]));
+        }
+        if self.mode != Mode::Both {
+            let next = format!(" switches to {}.", self.mode.cycle(1).label());
+            lines.push(Line::from(vec![" ".into(), key("tab"), next.fg(t.muted)]));
+        }
+        if !self.all {
+            lines.push(Line::from(vec![" ".into(), key("^o"), " also searches ignored and hidden files.".fg(t.muted)]));
+        }
+        Some(lines)
+    }
+
+    /// The title of a text field in a panel's bottom border (the list filter, the file
+    /// patterns): its key while it's empty and unfocused. `draw_field` draws the text.
+    fn field_title(&self, key: &'static str, name: &'static str, input: &Input, focused: bool, bad: bool) -> Line<'static> {
+        let t = THEMES[self.theme];
+        if focused || !input.text.is_empty() {
+            let (label, prompt) = if bad { (RED, RED) } else { (t.muted, t.accent) };
+            Line::from(vec![format!(" {name} ").fg(label), "❯ ".fg(prompt).bold()])
+        } else {
+            Line::from(vec![format!(" {key} ").fg(t.accent), format!("{name} ").fg(t.muted)])
         }
     }
 
@@ -1196,18 +1374,18 @@ impl App {
         let t = THEMES[self.theme];
         let shown = self.view.len();
 
-        // Sorting by size or date shows them in a column, instead of the hit counts.
-        let extra_w = match self.sort {
+        // Sorting by size or date shows them in a column, instead of the hit counts; either goes
+        // when it would leave the path less than 16 cells.
+        let room = (self.list_inner.width as usize).saturating_sub(2 + 6); // minus marker and badge
+        let column = match self.sort {
             Sort::Size => 9,      // "1023.9 KB"
             Sort::Modified => 12, // "Nov 29 14:05"
+            // Hit counts: at least 4 wide, wider if a count needs it (keeps the rows aligned).
+            _ if self.mode.contents() => self.files.iter().map(|f| f.hits).max().unwrap_or(0).to_string().len().max(4),
             _ => 0,
         };
-        let show_hits = self.mode.contents() && extra_w == 0;
-        // Hit count column: at least 4 wide, wider if a count needs it (keeps the rows aligned).
-        let hits_w = if show_hits { self.files.iter().map(|f| f.hits).max().unwrap_or(0).to_string().len().max(4) } else { 0 };
-        // Room for the path: minus selection marker, badge, size/date and hit count.
-        let room = (self.list_inner.width as usize)
-            .saturating_sub(2 + 6 + if extra_w > 0 { extra_w + 1 } else { 0 } + if show_hits { hits_w + 1 } else { 0 });
+        let column = if room >= column + 1 + 16 { column } else { 0 };
+        let room = if column > 0 { room - column - 1 } else { room };
         let selected = self.list.selected();
         // Build only the visible rows (a full list of 100k+ items per frame is slow), scrolling
         // like List would: just enough to keep the selection in view.
@@ -1221,17 +1399,18 @@ impl App {
         let items = self.view[offset..end].iter().map(|&j| &self.files[j]).zip(offset..).map(|(f, i)| {
             let (dir, base) = f.path.split_at(f.path.len() - basename(&f.path).len());
             let mut spans = vec![badge(f), Span::raw(" ")];
-            match self.sort {
-                Sort::Size => {
-                    let size = if f.dir { String::new() } else { human_size(f.size) };
-                    spans.push(format!("{size:>extra_w$} ").fg(t.secondary));
-                }
-                Sort::Modified => spans.push(format!("{:>extra_w$} ", short_date(f.modified)).fg(t.secondary)),
-                _ => {}
-            }
-            if show_hits {
-                let hits = if f.hits > 0 { f.hits.to_string() } else { String::new() };
-                spans.push(format!("{hits:>hits_w$} ").fg(t.count));
+            if column > 0 {
+                spans.push(match self.sort {
+                    Sort::Size => {
+                        let size = if f.dir { String::new() } else { human_size(f.size) };
+                        format!("{size:>column$} ").fg(t.secondary)
+                    }
+                    Sort::Modified => format!("{:>column$} ", short_date(f.modified)).fg(t.secondary),
+                    _ => {
+                        let hits = if f.hits > 0 { f.hits.to_string() } else { String::new() };
+                        format!("{hits:>column$} ").fg(t.count)
+                    }
+                });
             }
             spans.push(fit_dir(dir, base, room).fg(t.muted));
             spans.push(if f.name_match { base.fg(t.hit).bold() } else { Span::raw(base) });
@@ -1252,8 +1431,9 @@ impl App {
 
     }
 
-    /// The preview as display lines, each with whether it's a hit line (for Shift-↓/↑).
-    fn preview_lines(&self) -> Vec<(Line<'_>, bool)> {
+    /// The preview as rows `width` cells wide (wrapped lines go on below the text, not the line
+    /// numbers), each with whether it starts a hit line (for Shift-↓/↑).
+    fn preview_rows(&self, width: usize) -> Vec<(Line<'static>, bool)> {
         let t = THEMES[self.theme];
         let mut lines = Vec::with_capacity(self.preview.len());
         let mut last = None;
@@ -1265,6 +1445,7 @@ impl App {
             }
             last = l.number;
             let num = format!("{:>5}  ", l.number.map_or(String::new(), |n| n.to_string()));
+            let gutter = num.len();
             let mut spans = vec![if l.hits.is_empty() { num.fg(t.muted) } else { num.fg(t.hit).bold() }];
             let mut pos = 0;
             for &(a, b) in &l.hits {
@@ -1275,38 +1456,59 @@ impl App {
                 }
             }
             spans.push(Span::raw(l.text.get(pos..).unwrap_or("")));
-            lines.push((Line::from(spans), !l.hits.is_empty()));
+            let hit = !l.hits.is_empty();
+            lines.extend(wrap(&Line::from(spans), width, gutter).into_iter().enumerate().map(|(i, row)| (row, hit && i == 0)));
         }
         lines
     }
 
     fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
-        let mut lines: Vec<Line> = self.preview_lines().into_iter().map(|(line, _)| line).collect();
+        let width = area.width.saturating_sub(2) as usize;
+        let mut lines: Vec<Line> = self.preview_rows(width).into_iter().map(|(line, _)| line).collect();
         if lines.is_empty() && !self.preview_loading && self.selected().is_some() {
-            lines.push(match &self.preview_error {
+            lines = wrap(&match &self.preview_error {
                 Some(e) => Line::from(e.as_str().fg(RED)),
                 None => Line::from("no text preview".fg(t.secondary).italic()),
-            });
+            }, width, 0);
         }
         let name = self.selected().map_or("preview", |f| basename(&f.path));
         let mut block = panel(if self.dragging { t.accent } else { t.border }).title(pill(name, t.title_fg, t.title));
         if self.preview_loading {
             block = block.title(Line::from("loading… ".fg(t.accent).italic()).right_aligned());
         }
-        let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block);
-        let mut scroll = self.preview_scroll;
-        if scroll > 0 {
-            // Not past the end (line_count includes the borders but wants the inner width).
-            let rows = preview.line_count(area.width.saturating_sub(2));
-            let max = rows.saturating_sub(area.height as usize);
-            scroll = scroll.min(max.try_into().unwrap_or(u16::MAX));
-        }
-        frame.render_widget(preview.scroll((scroll, 0)), area);
+        // Not past the end.
+        let max = lines.len().saturating_sub(area.height.saturating_sub(2) as usize);
+        let scroll = self.preview_scroll.min(max.try_into().unwrap_or(u16::MAX));
+        frame.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), area);
         self.preview_scroll = scroll;
     }
 
-    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
+    /// The files the search couldn't read, each with why, over the middle of `area`.
+    fn draw_unread(&mut self, frame: &mut Frame, area: Rect) {
+        let t = THEMES[self.theme];
+        let (w, h) = ((area.width * 4 / 5).max(30).min(area.width), (area.height * 4 / 5).max(6).min(area.height));
+        let popup = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+        let n = self.unread.len();
+        let title = format!("couldn't read {n} file{}", if n == 1 { "" } else { "s" });
+        let block = panel(t.accent)
+            .title(pill(&title, t.title_fg, t.title))
+            .title_bottom(Line::from(vec![" esc ".fg(t.accent).bold(), "close ".fg(t.muted)]))
+            .padding(Padding::horizontal(1));
+        let inner = block.inner(popup);
+        let mut rows = Vec::new();
+        for (path, why) in &self.unread {
+            rows.extend(wrap(&Line::from(path.as_str().fg(t.secondary).bold()), inner.width as usize, 0));
+            rows.extend(wrap(&Line::from(format!("  {why}").fg(t.muted)), inner.width as usize, 2));
+        }
+        let max = rows.len().saturating_sub(inner.height as usize);
+        self.unread_scroll = self.unread_scroll.min(max.try_into().unwrap_or(u16::MAX));
+        frame.render_widget(Clear, popup);
+        frame.render_widget(Paragraph::new(rows).block(block).scroll((self.unread_scroll, 0)), popup);
+    }
+
+    /// Returns where the message went, if there's one.
+    fn draw_footer(&self, frame: &mut Frame, area: Rect) -> Rect {
         let t = THEMES[self.theme];
         // Key hints, or the latest message, on the right.
         let right = match &self.message {
@@ -1343,10 +1545,13 @@ impl App {
                 .spacing(2)
                 .areas(area);
         frame.render_widget(right, right_area);
-        if let Some(f) = self.selected() {
+        if let Some(f) = self.selected()
+            && f.path != basename(&f.path)
+        {
             info.push(format!("  {}", f.path).fg(t.muted));
         }
         frame.render_widget(Line::from(info), info_area);
+        if self.message.is_some() { right_area } else { Rect::default() }
     }
 }
 
@@ -1463,8 +1668,65 @@ fn panel<'a>(border: Color) -> Block<'a> {
         .border_style(Style::new().fg(border))
 }
 
+/// The text of a field in the bottom border of `area`, past its title (`title_w` cells, see
+/// `App::field_title`), up to one cell of border before the corner; scrolls like the query.
+/// `example` shows while it's empty and focused.
+fn draw_field(frame: &mut Frame, area: Rect, title_w: u16, input: &Input, focused: bool, example: Span) {
+    if !focused && input.text.is_empty() {
+        return;
+    }
+    let x = area.x + 1 + title_w;
+    let room = area.right().saturating_sub(x + 2);
+    let col = input.text[..input.cursor].width() as u16;
+    let scroll = col.saturating_sub(room.saturating_sub(1));
+    let y = area.bottom().saturating_sub(1);
+    let text = if input.text.is_empty() { example } else { Span::raw(input.text.as_str()) };
+    let line = Line::from(vec![text, " ".into()]); // a space before the border goes on
+    let w = (line.width() as u16 - scroll).min(room);
+    frame.render_widget(Paragraph::new(line).scroll((0, scroll)), Rect::new(x, y, w, 1));
+    if focused {
+        frame.set_cursor_position((x + col - scroll, y));
+    }
+}
+
 fn pill(text: &str, fg: Color, bg: Color) -> Span<'static> {
     format!(" {text} ").fg(fg).bg(bg).bold()
+}
+
+/// Wraps `line` into rows of `width` cells, at spaces where it can, continuing past the first
+/// `indent` cells (the line numbers). Paragraph's own wrapping can't indent.
+fn wrap(line: &Line, width: usize, indent: usize) -> Vec<Line<'static>> {
+    let cells: Vec<(char, Style)> = line.spans.iter().flat_map(|s| s.content.chars().map(move |c| (c, s.style))).collect();
+    let hang = if width > indent + 8 { indent } else { 0 }; // too narrow: use the whole row
+    let (mut rows, mut start) = (Vec::new(), 0);
+    while start < cells.len() || rows.is_empty() {
+        let pad = if rows.is_empty() { 0 } else { hang };
+        let (mut end, mut w, mut space) = (start, pad, None);
+        while let Some(&(c, _)) = cells.get(end) {
+            w += c.width().unwrap_or(0);
+            if w > width {
+                break;
+            }
+            end += 1;
+            if c == ' ' && end > indent {
+                space = Some(end); // break after it (not inside the line numbers)
+            }
+        }
+        if end < cells.len() && let Some(s) = space {
+            end = s;
+        }
+        end = end.max(start + 1).min(cells.len()); // a char wider than the row gets one anyway
+        let mut spans = vec![Span::raw(" ".repeat(pad))];
+        for &(c, style) in &cells[start..end] {
+            match spans.last_mut() {
+                Some(s) if s.style == style => s.content.to_mut().push(c),
+                _ => spans.push(Span::styled(c.to_string(), style)),
+            }
+        }
+        rows.push(Line::from(spans));
+        start = end;
+    }
+    rows
 }
 
 /// fzf-style filter: each space-separated term of `filter` appears in `path` in order, not
@@ -1554,41 +1816,75 @@ fn name_matches(re: &Regex, folders_only: bool, path: &str, seen: &mut HashSet<S
     out
 }
 
-/// What rga's stderr boils down to. For files it couldn't read: how many, and the innermost
-/// "Caused by" entry if it says something (`2: Could not find executable "pdftotext".`, not
-/// `2: ExitStatus(…)`). Otherwise that entry or the last line that isn't a separator or a JSON
-/// record. Streams, as a search over many broken files can print a lot.
-fn telling_line(stderr: impl BufRead) -> Option<String> {
+/// How rg starts its message about a file pattern it can't parse.
+const GLOB_ERROR: &str = "error parsing glob '";
+
+/// The reason in rg's message about a bad file pattern, e.g. "unclosed character class; missing ']'".
+fn glob_cause(error: &str) -> Option<String> {
+    let (_, rest) = error.split_once(GLOB_ERROR)?;
+    Some(rest.split_once("': ").map_or(rest, |(_, why)| why).to_string())
+}
+
+/// Boils rga's stderr down to one line for the footer: "couldn't read FILE and N more files:
+/// CAUSE" (the innermost "Caused by" line that says something), else the last line. Also lists
+/// each file it couldn't read with why: what the extracting tool said last (e.g. pdftotext's
+/// "Couldn't read xref table"), else that file's innermost cause. Streams, as a search over
+/// many broken files can print a lot.
+fn read_errors(stderr: impl BufRead) -> (Option<String>, Vec<(String, String)>) {
     let (mut cause, mut last, mut failed, mut first) = (None, None, 0, None);
+    // Path, the tool's last word, the innermost cause; `in_file` while lines are about the last one.
+    let (mut files, mut in_file) = (Vec::<(String, Option<String>, Option<String>)>::new(), false);
     for line in stderr.split(b'\n').map_while(Result::ok) {
         let line = String::from_utf8_lossy(&line);
         let l = line.trim();
         if l.is_empty() || l.starts_with('{') || l.starts_with("---") {
             continue;
         }
-        if let Some((path, _)) = l.strip_prefix("rg: ").and_then(|l| l.split_once(": preprocessor command failed")) {
-            failed += 1;
-            first.get_or_insert_with(|| basename(path).to_string()); // the footer is narrow
-            continue;
+        if let Some(rest) = l.strip_prefix("rg: ") {
+            if let Some((path, _)) = rest.split_once(": preprocessor command failed") {
+                failed += 1;
+                first.get_or_insert_with(|| basename(path).to_string()); // the footer is narrow
+                files.push((path.to_string(), None, None));
+                in_file = true;
+                continue;
+            }
+            in_file = false;
+            if let Some((path, why)) = rest.split_once(": ")
+                && why.contains("(os error") // e.g. "Permission denied (os error 13)"
+            {
+                files.push((path.to_string(), Some(why.to_string()), None));
+            }
         }
+        let file = files.last_mut().filter(|_| in_file);
         match l.split_once(": ") {
             Some((n, rest)) if n.parse::<u32>().is_ok() => {
                 let noise = ["ExitStatus(", "subprocess: ", "adapting "].iter().any(|p| rest.starts_with(p));
                 if !noise {
                     cause = Some(rest.to_string());
+                    if let Some(f) = file {
+                        f.2 = Some(rest.to_string());
+                    }
                 }
             }
-            _ => last = Some(l.to_string()),
+            _ => {
+                let rga_says = l.contains(" adapter: ") || l.starts_with("Error: ") || l == "Caused by:";
+                if let Some(f) = file.filter(|_| !rga_says) {
+                    f.1 = Some(l.to_string());
+                }
+                last = Some(l.to_string());
+            }
         }
     }
-    let Some(first) = first else { return cause.or(last) };
+    let unread = files.into_iter().map(|(path, said, why)| (path, said.or(why).unwrap_or_else(|| "no reason given".into())));
+    let unread = unread.collect();
+    let Some(first) = first else { return (cause.or(last), unread) };
     let more = match failed - 1 {
         0 => String::new(),
         1 => " and 1 more file".into(),
         n => format!(" and {n} more files"),
     };
     let why = cause.map_or(String::new(), |c| format!(": {c}"));
-    Some(format!("couldn't read {first}{more}{why}"))
+    (Some(format!("couldn't read {first}{more}{why}")), unread)
 }
 
 /// Turns an `rga --json` match/context record into a preview line.
@@ -1875,6 +2171,7 @@ struct Args {
     reverse: bool,
     all: bool,
     fixed: bool,
+    globs: String,
 }
 
 fn parse_args() -> Args {
@@ -1884,7 +2181,7 @@ fn parse_args() -> Args {
     let (mut sort, mut reverse) = load_config("sort").as_deref().and_then(parse_sort).unwrap_or((Sort::Hits, false));
     let mut cli_reverse = false;
     let (mut all, mut fixed) = (false, false);
-    let mut words = Vec::new();
+    let (mut words, mut globs) = (Vec::new(), Vec::new());
     let mut args = split_flags(std::env::args().skip(1)).into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1903,6 +2200,7 @@ fn parse_args() -> Args {
             "-r" | "--reverse" => cli_reverse = true,
             "-a" | "--all" => all = true,
             "-F" | "--fixed-strings" => fixed = true,
+            "-g" | "--glob" => globs.push(args.next().unwrap_or_default()),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -1930,7 +2228,7 @@ fn parse_args() -> Args {
         (false, true) => Mode::Names,
         _ => Mode::Contents,
     };
-    Args { mode, query: words.join(" "), theme, sort, reverse: reverse != cli_reverse, all, fixed }
+    Args { mode, query: words.join(" "), theme, sort, reverse: reverse != cli_reverse, all, fixed, globs: globs.join(" ") }
 }
 
 /// Set by SIGTERM or SIGINT: quit through the normal path, which restores the terminal.
@@ -2016,6 +2314,7 @@ fn main() -> io::Result<()> {
     }
     let mut app = App::new(args.query, args.mode);
     (app.theme, app.sort, app.reverse, app.all, app.fixed) = (args.theme, args.sort, args.reverse, args.all, args.fixed);
+    app.globs = Input::new(args.globs);
     handle_quit_signals();
     app.start_search();
     let mut terminal = ratatui::init();
@@ -2288,17 +2587,26 @@ mod tests {
             2: Could not find executable \"pdftotext\".\n\
             -------------------------------------------------------------------------------\n\
             {\"data\":{},\"type\":\"summary\"}\n";
-        assert_eq!(telling_line(missing_tool.as_bytes()).unwrap(), "couldn't read x.pdf: Could not find executable \"pdftotext\".");
+        assert_eq!(read_errors(missing_tool.as_bytes()).0.unwrap(), "couldn't read x.pdf: Could not find executable \"pdftotext\".");
         let broken = "rg: a.pdf: preprocessor command failed: '\"rga-preproc\" \"a.pdf\"': \n\
             Syntax Error: Couldn't read xref table\nError: copying adapter output to stdout\n\nCaused by:\n    \
             0: adapting /a/a.pdf.txt via postprocpagebreaks failed\n    \
             1: subprocess: Command { std: \"pdftotext\" \"-\" \"-\", kill_on_drop: false }\n    \
             2: ExitStatus(unix_wait_status(256))\n\
             rg: b.pdf: preprocessor command failed: '\"rga-preproc\" \"b.pdf\"': \n";
-        assert_eq!(telling_line(broken.as_bytes()).unwrap(), "couldn't read a.pdf and 1 more file");
+        assert_eq!(read_errors(broken.as_bytes()).0.unwrap(), "couldn't read a.pdf and 1 more file");
         let regex = "regex parse error:\n    (?:a{2,1})\n        ^^^^^\nerror: invalid repetition count range\n";
-        assert_eq!(telling_line(regex.as_bytes()).unwrap(), "error: invalid repetition count range");
-        assert_eq!(telling_line(&b""[..]), None);
+        assert_eq!(read_errors(regex.as_bytes()).0.unwrap(), "error: invalid repetition count range");
+        assert_eq!(read_errors(&b""[..]), (None, vec![]));
+        // Each unread file with what its tool said, else the innermost cause.
+        let unread = |s: &str| read_errors(s.as_bytes()).1;
+        assert_eq!(unread(missing_tool), [("x.pdf".into(), "Could not find executable \"pdftotext\".".into())]);
+        assert_eq!(
+            unread(broken),
+            [("a.pdf".into(), "Syntax Error: Couldn't read xref table".into()), ("b.pdf".into(), "no reason given".into())]
+        );
+        let denied = "rg: ./secret.txt: Permission denied (os error 13)\n";
+        assert_eq!(unread(denied), [("./secret.txt".into(), "Permission denied (os error 13)".into())]);
     }
 
     #[test]
@@ -2359,7 +2667,7 @@ mod tests {
         let mut app = App::new("q".into(), Mode::Contents);
         app.add(hit("a.txt", 1, 1));
         app.sort_files();
-        (app.filtering, app.filter) = (true, Input::new("abcdefghijklmnopqrstuvwxyz".into()));
+        (app.focus, app.filter) = (Focus::Filter, Input::new("abcdefghijklmnopqrstuvwxyz".into()));
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 6)).unwrap();
         terminal.draw(|f| app.draw_list(f, Rect::new(0, 0, 30, 6))).unwrap();
         let buf = terminal.backend().buffer();
@@ -2397,6 +2705,62 @@ mod tests {
     }
 
     #[test]
+    fn file_patterns_limit_the_search_and_bad_ones_say_so() {
+        let _serial = serial();
+        use KeyModifiers as M;
+        let press = |app: &mut App, code, mods| app.handle_key(KeyEvent::new(code, mods));
+        let mut app = App::new("q".into(), Mode::Names);
+        app.globs = Input::new("*.pdf  !old/".into());
+        assert_eq!(app.command("rg").get_args().collect::<Vec<_>>(), ["--iglob=*.pdf", "--iglob=!old/"]);
+        // Editing them (Ctrl-G) drops the listing name search reuses; Esc clears them.
+        app.listing = Some((Instant::now(), Arc::new(Vec::new())));
+        press(&mut app, KeyCode::Char('g'), M::CONTROL);
+        press(&mut app, KeyCode::Char('['), M::NONE);
+        assert_eq!((app.globs.text.as_str(), app.query.text.as_str()), ("*.pdf  !old/[", "q"));
+        assert!(app.listing.is_none() && app.search_due.is_some());
+        // rg's complaint (here from `rg --files`, whose other errors are dropped) shows as such.
+        app.start_search();
+        let start = Instant::now();
+        while app.pending > 0 && start.elapsed() < Duration::from_secs(10) {
+            app.receive();
+        }
+        app.receive(); // the error may arrive after Done
+        assert_eq!(app.glob_error.as_deref(), Some("unclosed character class; missing ']'"));
+        assert!(app.search_error.is_none());
+        press(&mut app, KeyCode::Esc, M::NONE);
+        assert_eq!((app.globs.text.as_str(), app.focus), ("", Focus::Query));
+    }
+
+    #[test]
+    fn ctrl_c_stops_a_search_and_ctrl_x_lists_unread_files() {
+        let _serial = serial(); // switching modes searches
+        use KeyModifiers as M;
+        let press = |app: &mut App, code, mods| app.handle_key(KeyEvent::new(code, mods));
+        let mut app = App::new("q".into(), Mode::Contents);
+        (app.search_id, app.pending, app.searched) = (7, 1, "q".into());
+        app.add(hit("a.txt", 1, 1));
+        app.tx.send((7, Msg::Unread(vec![("b.pdf".into(), "broken".into()), ("a.pdf".into(), "broken".into())]))).unwrap();
+        app.receive();
+        assert!(!press(&mut app, KeyCode::Char('c'), M::CONTROL)); // stops, doesn't quit
+        assert!(app.stopped && app.pending == 0 && app.files.len() == 1);
+        app.tx.send((7, Msg::Found(hit("late.txt", 1, 1)))).unwrap(); // from the stopped search
+        app.receive();
+        assert_eq!(app.files.len(), 1);
+        app.set_mode(Mode::Names);
+        assert!(app.cache[Mode::Contents as usize].is_none()); // incomplete: not kept
+        // The list of unread files, sorted; arrows scroll it, other keys close it and still work.
+        app.unread = vec![("a.pdf".into(), "broken".into()), ("b.pdf".into(), "broken".into())];
+        press(&mut app, KeyCode::Char('x'), M::CONTROL);
+        assert!(app.show_unread);
+        press(&mut app, KeyCode::Down, M::NONE);
+        assert_eq!((app.show_unread, app.unread_scroll), (true, 1));
+        press(&mut app, KeyCode::Char('z'), M::NONE);
+        assert!(!app.show_unread && app.query.text == "qz");
+        app.pending = 0;
+        assert!(press(&mut app, KeyCode::Char('c'), M::CONTROL)); // nothing running: quits
+    }
+
+    #[test]
     fn the_filter_narrows_the_list_without_searching() {
         use KeyModifiers as M;
         let press = |app: &mut App, code, mods| app.handle_key(KeyEvent::new(code, mods));
@@ -2419,7 +2783,7 @@ mod tests {
         app.add(hit("src/lib.rs", 1, 1));
         assert_eq!(rows(&app), "plans/ROADMAP.md README.md docs/rmd.txt");
         assert!(!press(&mut app, KeyCode::Esc, M::NONE)); // clears the filter, doesn't quit
-        assert_eq!((app.filtering, app.view.len()), (false, 5));
+        assert_eq!((app.focus, app.view.len()), (Focus::Query, 5));
         assert_eq!(app.selected().unwrap().path, "README.md"); // still on it
         assert!(press(&mut app, KeyCode::Esc, M::NONE)); // now Esc quits
     }
@@ -2441,14 +2805,27 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_preview_lines_stay_right_of_the_line_numbers() {
+        let rows = |text: &str, width| -> Vec<String> {
+            wrap(&Line::from(text.to_string()), width, 7).iter().map(|l| l.to_string()).collect()
+        };
+        assert_eq!(rows("   12  one two three four", 18), ["   12  one two ", "       three four"]);
+        assert_eq!(rows("   12  abcdefghijklmnopq", 18), ["   12  abcdefghijk", "       lmnopq"]); // no space: hard break
+        assert_eq!(rows("    1  ab", 18), ["    1  ab"]);
+        assert_eq!(rows("", 18), [""]);
+        assert_eq!(rows("   12  abcdef", 10), ["   12  abc", "def"]); // too narrow to indent
+        assert_eq!(rows("ab界c", 3), ["ab", "界c"]); // wide chars don't get split
+    }
+
+    #[test]
     fn fixed_strings_take_regex_characters_literally() {
         let _serial = serial();
         let mut app = App::new("(draft".into(), Mode::Names);
         app.start_search();
-        assert!(app.message.is_some()); // not a valid regex
+        assert_eq!(app.query_error.as_deref(), Some("unclosed group"));
         app.fixed = true;
         app.start_search();
-        assert!(app.message.is_none() && app.pending == 1);
+        assert!(app.query_error.is_none() && app.pending == 1);
         let mut cmd = app.command("rga");
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--fixed-strings"]);
         cmd = app.command("rg"); // rg --files has no pattern

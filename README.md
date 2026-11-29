@@ -30,6 +30,7 @@ Or build it from a checkout of this repository with `cargo install --path .`.
 grepvine                  # start empty, then type
 grepvine "invoice 2024"   # start with a query
 grepvine -n report        # search file names
+grepvine -g '*.pdf' tax   # search only PDFs
 ```
 
 | Flag | |
@@ -39,6 +40,7 @@ grepvine -n report        # search file names
 | `-b`, `--both` | search both (same as `-c -n`) |
 | `-a`, `--all` | include ignored and hidden files |
 | `-F`, `--fixed-strings` | match the query as plain text, not as a regular expression |
+| `-g`, `--glob GLOB` | search only files matching GLOB, e.g. `'*.pdf'`; `'!*.log'` skips files (see "Which files") |
 | `--sort KEY` | `hits` (default), `name`, `path`, `type`, `modified` or `size` |
 | `-r`, `--reverse` | reverse the sort order |
 | `--theme NAME` | `grape` (default), `lagoon`, `vintage` or `brass` |
@@ -49,14 +51,19 @@ Options can also be written as `--sort=size`, and short ones combined: `-nr`.
 
 - **What to search:** Contents, Names or Both, shown in the menu at the top right. Switch with Tab / Shift-Tab or a click. Results you switch away from are kept: switching back with the same query shows them again instantly.
 - **Queries** are regular expressions, as in ripgrep: `grape|wine`, `report.*2024`, `\bvine\b`. Matching ignores case unless the query has an uppercase letter. A space is just a character: `invoice 2024` finds that phrase, not files with both words.
-- **Plain text:** press Ctrl-L, click `.*`, or start with `-F` to match the query literally, so `(draft)` or `c++` find exactly that. The `.*` pill is lit while the query is a regular expression.
+- **Plain text:** press Ctrl-L, click `.*`, or start with `-F` to match the query literally, so `(draft)` or `c++` find exactly that. The `.*` pill is lit while the query is a regular expression. If the query isn't a valid regular expression, the search bar turns red and the list says why.
 - **Filtering the results:** Ctrl-F moves the cursor to the filter at the bottom of the list, which narrows the results without searching again. It matches letters in order anywhere in the path, as in fzf: `rdmp` finds `plans/ROADMAP.md`; several words must all match. Ctrl-F goes back to the query and keeps the filter; Esc clears it.
 - **Name search** matches the file or folder name, not the folders above it. End the query with `/` to find only folders: `plan/` finds `plans/`, and `/` alone lists all folders. Selecting a folder previews the files inside it. To stay fast, name search reuses the list of files for 30 seconds, so a file created meanwhile can take that long to show up by name.
 - **Which files:** like ripgrep, grepvine skips files listed in `.gitignore` and hidden files (names starting with a dot). Press Ctrl-O, click "all files", or start with `-a` to include them. `.git` folders always stay out.
+- **File patterns:** Ctrl-G moves the cursor to "files" at the bottom of the search bar (or start with `-g`). Patterns there limit the search to matching files, in contents and names: `*.pdf` searches only PDFs, `*.pdf *.docx` both, `!*.log` everything but log files, `!old/` skips folders named `old`. They're globs as in `.gitignore`, separated by spaces, ignoring case. Unlike the filter, they make a search faster, because other files aren't read at all. Ctrl-G goes back to the query; Esc clears them.
+
+When nothing is found, the list suggests what to try: another mode, including ignored and hidden files, or changing the file patterns.
 
 The preview shows up to 300 matches with 3 lines of context around each; Shift-↓ and Shift-↑ jump to the next and previous match. For a file that only matched by name, it shows the start of the file. The bar at the bottom shows the file type, size, number of lines (text) or pages (PDF), and the path.
 
-If rga can't read some files, for example because `pdftotext` isn't installed or a PDF is broken, the bar at the bottom says which and why after the search, and the preview of such a file says why too.
+If rga can't read some files, for example because `pdftotext` isn't installed or a PDF is broken, the bar at the bottom says so after the search. Ctrl-X (or a click on that message) lists every such file with the reason, e.g. pdftotext's "Couldn't read xref table"; Esc closes the list. The preview of such a file says why too.
+
+A long search can be stopped with Ctrl-C (the list title says "searching… ^c stops"); what was found so far stays. Ctrl-C again quits.
 
 ## Opening files
 
@@ -71,16 +78,18 @@ Enter (or a double-click) opens the selected file in its default app (`open` on 
 | Shift-↓ Shift-↑ | jump to the next or previous match in the preview |
 | PgUp, PgDn | scroll the preview |
 | Ctrl-F | filter the results (again: back to the query; Esc clears the filter) |
+| Ctrl-G | edit the file patterns (again: back to the query; Esc clears them) |
 | Ctrl-L | match the query as plain text or as a regular expression |
 | Tab, Shift-Tab | switch between Contents, Names and Both |
 | Ctrl-O | include or skip ignored and hidden files |
+| Ctrl-X | list the files rga couldn't read |
 | Ctrl-S | next sort order |
 | Ctrl-R | reverse the sort order |
 | Ctrl-T | next color theme |
 | Shift-← → | make the file list narrower or wider |
-| Esc, Ctrl-C | quit (Esc clears the filter first while it has the cursor) |
+| Esc, Ctrl-C | quit (Esc clears the filter or the file patterns first while they have the cursor; Ctrl-C stops a running search first) |
 
-**Editing the query** (or the filter) works like a text field:
+**Editing the query** (or the filter, or the file patterns) works like a text field:
 
 | | macOS | Linux |
 |---|---|---|
@@ -91,11 +100,11 @@ Enter (or a double-click) opens the selected file in its default app (`open` on 
 | delete to the end | Ctrl-K | Ctrl-K |
 | jump to the start or end | ⌘← ⌘→, Home, End | Home, End |
 
-Pasting puts the text into the query; line breaks and tabs in it become spaces, so a pasted line never opens a file.
+Pasting puts the text into the field with the cursor; line breaks and tabs in it become spaces, so a pasted line never opens a file.
 
 Readline keys work everywhere: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Alt-B, Alt-F, Alt-D. On macOS, the ⌥ and ⌘ shortcuts depend on the terminal translating them into those keys. Ghostty does this by default for ⌘⌫, ⌘←/→ and ⌥←/→; if ⌥⌫ deletes only one character, add `keybind = alt+backspace=text:\x1b\x7f` to Ghostty's config. In iTerm2 and Terminal.app, set Option to act as Meta (Esc+) for the ⌥ shortcuts; ⌘ shortcuts there need custom key mappings, so use Ctrl-U, Ctrl-A and Ctrl-E instead. If Backspace deletes a whole word, your terminal sends Ctrl-H for it (which is Ctrl-Backspace on Linux); set it to send `^?` (DEL) for Backspace.
 
-**Mouse:** click a result to select it, double-click to open it; click Contents, Names, Both, `.*`, "all files" or the sort label to change them; drag the line between the two panels to resize them; scroll the list or the preview with the wheel.
+**Mouse:** click a result to select it, double-click to open it; click Contents, Names, Both, `.*`, "all files" or the sort label to change them; click an error at the bottom to list the files rga couldn't read; drag the line between the two panels to resize them; scroll the list or the preview with the wheel.
 
 ## Settings
 
