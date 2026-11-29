@@ -2,13 +2,14 @@
 name = "grepvine"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.88" # let chains
 license = "MIT OR Apache-2.0"
 description = "Terminal UI for searching text, PDFs and office documents, built on ripgrep-all"
 repository = "https://github.com/lhdjung/grepvine"
 readme = "README.md"
 keywords = ["search", "tui", "ripgrep", "pdf", "grep"]
 categories = ["command-line-utilities", "text-processing"]
-exclude = ["AGENTS.md", "CLAUDE.md", "plans/"]
+exclude = [".github/", "AGENTS.md", "CLAUDE.md", "plans/"]
 
 [dependencies]
 libc = "0.2.191"

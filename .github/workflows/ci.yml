@@ -1,0 +1,22 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install rg and rga (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ripgrep ripgrep-all
+      - name: Install rg and rga (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y ripgrep
+          curl -sSL https://github.com/phiresky/ripgrep-all/releases/download/v0.10.10/ripgrep_all-v0.10.10-x86_64-unknown-linux-musl.tar.gz | tar xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/ripgrep_all-v0.10.10-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
