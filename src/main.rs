@@ -9,9 +9,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -219,9 +221,24 @@ enum Msg {
 /// A child process; dropping it kills its whole process group (rga → rg → rga-preproc).
 struct Group(Child);
 
+/// Process groups of the running children, for `on_quit_signal`.
+// ponytail: 8 slots, at most 3 groups run at once; a 9th would go unregistered.
+static GROUPS: [AtomicI32; 8] = [const { AtomicI32::new(0) }; 8];
+
+impl Group {
+    fn new(child: Child) -> Self {
+        let pid = child.id() as i32;
+        let _ = GROUPS.iter().find(|s| s.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        Group(child)
+    }
+}
+
 impl Drop for Group {
     fn drop(&mut self) {
-        unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
+        let pid = self.0.id() as i32;
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        // Unregistered only now, before the pid is reaped and could be reused.
+        let _ = GROUPS.iter().find(|s| s.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok());
         let _ = self.0.wait();
     }
 }
@@ -426,7 +443,7 @@ impl App {
             }
             let _ = tx.send((id, Msg::Done));
         });
-        Some(Group(child))
+        Some(Group::new(child))
     }
 
     /// Starts a new preview once the selection has rested for PREVIEW_DEBOUNCE.
@@ -660,6 +677,12 @@ impl App {
             self.query.replace_range(from..to, "");
             self.cursor = from;
             self.changed();
+        }
+    }
+    /// Pasted text goes into the query (with bracketed paste, a newline in it isn't Enter).
+    fn paste(&mut self, text: &str) {
+        for c in text.trim_matches(['\r', '\n']).chars() {
+            self.insert(if c.is_control() { ' ' } else { c });
         }
     }
     fn move_cursor(&mut self, right: bool) {
@@ -1135,21 +1158,70 @@ fn parse_preview(line: &str) -> Option<Msg> {
         return None;
     }
     let data = &v["data"];
-    // Byte-for-byte replacements keep the submatch offsets valid: tabs etc. become spaces.
-    let text: String = data["lines"]["text"]
-        .as_str()?
-        .trim_end_matches(['\n', '\r'])
-        .chars()
-        .map(|c| if c.is_ascii_control() { ' ' } else { c })
-        .collect();
+    // Lines that aren't valid UTF-8 arrive base64-encoded.
+    let lines = &data["lines"];
+    let bytes = match lines["text"].as_str() {
+        Some(text) => text.as_bytes().to_vec(),
+        None => base64_decode(lines["bytes"].as_str()?)?,
+    };
+    let (text, offsets) = line_text(&bytes);
     let hits = data["submatches"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|m| Some((m["start"].as_u64()? as usize, m["end"].as_u64()? as usize)))
+        .filter_map(|m| {
+            let at = |key: &str| offsets.get(m[key].as_u64()? as usize).copied();
+            Some((at("start")?, at("end")?))
+        })
         .filter(|(a, b)| b > a) // the `^` of a name-only preview matches empty strings
         .collect();
     Some(Msg::Preview(PreviewLine { number: data["line_number"].as_u64(), text, hits }))
+}
+
+/// A line's raw bytes as display text: control chars become spaces, bytes that aren't UTF-8 are
+/// read as Latin-1 (the usual culprit). Also returns where each byte offset ends up in the text,
+/// for the hit ranges.
+fn line_text(bytes: &[u8]) -> (String, Vec<usize>) {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    let mut text = String::with_capacity(end);
+    let mut offsets = Vec::with_capacity(bytes.len() + 1);
+    for chunk in bytes[..end].utf8_chunks() {
+        for c in chunk.valid().chars() {
+            offsets.extend(std::iter::repeat_n(text.len(), c.len_utf8()));
+            text.push(if c.is_ascii_control() { ' ' } else { c });
+        }
+        for &b in chunk.invalid() {
+            offsets.push(text.len());
+            text.push(if b >= 0xA0 { char::from(b) } else { '?' });
+        }
+    }
+    offsets.resize(bytes.len() + 1, text.len()); // the trimmed line end, and one past it
+    (text, offsets)
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut buf, mut bits) = (0u32, 0);
+    for c in s.bytes().take_while(|&c| c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6 | u32::from(v)) & 0xFFFF;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// The query as a regex, with smart case like rga: case-insensitive unless it has uppercase.
@@ -1351,8 +1423,39 @@ fn parse_args() -> Args {
     Args { mode, query: words.join(" "), theme, sort, reverse: reverse || cli_reverse, all }
 }
 
+/// Set by SIGTERM or SIGINT: quit through the normal path, which restores the terminal.
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+/// The children live in their own process groups, so these signals don't reach them: kill them
+/// here. On SIGHUP the terminal is gone, and crossterm spins forever reading a closed tty, so the
+/// main loop would never see a flag: die right away instead, as without this handler.
+extern "C" fn on_quit_signal(sig: libc::c_int) {
+    for slot in &GROUPS {
+        let pid = slot.load(Ordering::SeqCst);
+        if pid > 0 {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+    if sig == libc::SIGHUP {
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig); // delivered once the handler returns
+        }
+    }
+    QUIT.store(true, Ordering::Relaxed);
+}
+
+fn handle_quit_signals() {
+    for sig in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::signal(sig, on_quit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    }
+}
+
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     loop {
+        if QUIT.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         terminal.draw(|f| app.draw(f))?;
 
         // Handle every pending event before the next draw (keeps pastes and drags snappy).
@@ -1366,6 +1469,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     }
                 }
                 Event::Mouse(m) => app.handle_mouse(m),
+                Event::Paste(text) => app.paste(&text),
                 _ => {}
             }
         }
@@ -1395,17 +1499,18 @@ fn main() -> io::Result<()> {
     }
     let mut app = App::new(args.query, args.mode);
     (app.theme, app.sort, app.reverse, app.all) = (args.theme, args.sort, args.reverse, args.all);
+    handle_quit_signals();
     app.start_search();
     let mut terminal = ratatui::init();
-    execute!(io::stdout(), EnableMouseCapture)?;
-    // ratatui's panic hook restores the terminal but doesn't know about the mouse.
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    // ratatui's panic hook restores the terminal but doesn't know about mouse and paste.
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(io::stdout(), DisableMouseCapture);
+        let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         hook(info);
     }));
     let result = run(&mut terminal, &mut app);
-    let _ = execute!(io::stdout(), DisableMouseCapture);
+    let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
     result // dropping `app` kills any running rga
 }
@@ -1430,6 +1535,23 @@ mod tests {
         let empty = r#"{"type":"match","data":{"path":{"text":"c.txt"},"lines":{"text":"l1\n"},"line_number":1,"absolute_offset":0,"submatches":[{"match":{"text":""},"start":0,"end":0}]}}"#;
         let Some(Msg::Preview(l)) = parse_preview(empty) else { panic!("no preview line") };
         assert!(l.hits.is_empty());
+        // Latin-1 "café hello latin1\n", as rga sends lines that aren't UTF-8.
+        let latin1 = r#"{"type":"match","data":{"path":{"text":"l1.txt"},"lines":{"bytes":"Y2Fm6SBoZWxsbyBsYXRpbjEK"},"line_number":2,"absolute_offset":0,"submatches":[{"match":{"text":"latin1"},"start":11,"end":17}]}}"#;
+        let Some(Msg::Preview(l)) = parse_preview(latin1) else { panic!("no preview line") };
+        assert_eq!(l.text, "café hello latin1");
+        assert_eq!(&l.text[l.hits[0].0..l.hits[0].1], "latin1");
+        assert_eq!(base64_decode("aGk=").unwrap(), b"hi");
+    }
+
+    #[test]
+    fn quit_signals_kill_the_children() {
+        use std::os::unix::process::ExitStatusExt;
+        let child = Command::new("sleep").arg("10").process_group(0).spawn().unwrap();
+        let mut group = Group::new(child);
+        handle_quit_signals();
+        unsafe { libc::raise(libc::SIGTERM) };
+        assert!(QUIT.load(Ordering::Relaxed)); // the main loop quits and restores the terminal
+        assert_eq!(group.0.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[test]
@@ -1570,6 +1692,8 @@ mod tests {
         press(&mut app, KeyCode::Char('@'), M::CONTROL | M::ALT); // AltGr
         press(&mut app, KeyCode::Char('q'), M::ALT); // stray Alt combo: ignored
         assert_eq!(app.query, "x@");
+        app.paste("a\tb\n"); // a copied line: the newline isn't Enter, the tab isn't Tab
+        assert_eq!((app.query.as_str(), app.mode), ("x@a b", Mode::Contents));
     }
 
     #[test]
