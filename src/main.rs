@@ -39,7 +39,7 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Tab stops in the preview (bat's default).
 const TAB_WIDTH: usize = 4;
 /// Max matching lines rga returns for one preview.
-const PREVIEW_MAX_MATCHES: &str = "300";
+const PREVIEW_MAX_MATCHES: usize = 300;
 /// How long name searches reuse the folder listing (`rg --files`) instead of walking it again.
 const LISTING_TTL: Duration = Duration::from_secs(30);
 /// Room the query keeps before the mode menu drops its key hints (and, if that's not enough,
@@ -56,18 +56,23 @@ usage: grepvine [options] [--] [query...]
   -b, --both      search both, same as -c -n (name search also finds directories)
   -a, --all       include ignored and hidden files (.git stays out)
   -F, --fixed-strings  match the query as plain text, not as a regex
+  -s, --case-sensitive match case (without it, case is ignored)
+  -w, --word-regexp    match whole words only
   -g, --glob GLOB search only files matching GLOB, e.g. '*.pdf' ('!*.log' skips files;
                   several go in one argument, separated by spaces, or in several -g)
   --sort KEY      hits (default), name, path, type, modified or size
   -r, --reverse   reverse the sort order
-  --theme NAME    grape (default), lagoon, vintage or brass (also $GREPVINE_THEME)
+  --theme NAME    grape (default), lagoon, vintage, brass or terminal (the terminal's own
+                  colors; also $GREPVINE_THEME)
 A query ending in / finds directories only by name, e.g. plan/ (/ alone: all of them).
 In the TUI, Ctrl-C stops a running search (again: quits), Ctrl-X lists the files rga couldn't read,
 Tab / Shift-Tab (or a click) switch modes, Ctrl-O toggles --all, Ctrl-L toggles -F,
+Ctrl-Y toggles -s, Ctrl-D toggles -w,
 Ctrl-G edits the file patterns (-g), Ctrl-F filters the results,
 Shift-Up/Down jump between hits in the preview,
 Ctrl-S cycles the sort order, Ctrl-R reverses it, and Ctrl-T cycles themes.
-Sort order and theme are remembered in ~/.config/grepvine/.";
+Settings changed in the TUI (sort order, theme, mode, toggles, panel width) are remembered in
+~/.config/grepvine/; options override them for one run.";
 
 /// Colors by role. Truecolor; downsampled to xterm-256 where COLORTERM doesn't say truecolor.
 #[derive(Clone, Copy)]
@@ -90,7 +95,7 @@ const fn rgb(hex: u32) -> Color {
 }
 
 /// Built-in themes; the first is the default.
-const THEMES: [Theme; 4] = [
+const THEMES: [Theme; 5] = [
     Theme {
         name: "grape", // deep purple and soft violet, matches in red like rga
         accent: rgb(0xB49CFF),
@@ -142,6 +147,20 @@ const THEMES: [Theme; 4] = [
         muted: rgb(0x86A3AB),
         count: rgb(0xE9C46A),
         selected: rgb(0x2A5D6B),
+    },
+    Theme {
+        // The terminal's own 16 colors, so it follows its color scheme, light or dark.
+        name: "terminal",
+        accent: Color::LightMagenta,
+        hit: Color::Red,
+        mark: (Color::Black, Color::Yellow),
+        title: Color::Blue,
+        title_fg: Color::White, // bright white
+        border: Color::Blue,
+        secondary: Color::Reset, // the terminal's text color
+        muted: Color::DarkGray,  // bright black
+        count: Color::Magenta,
+        selected: Color::Blue,
     },
 ];
 const INK: Color = rgb(0x1C1B22); // text on light pills
@@ -209,6 +228,8 @@ enum Focus {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Button {
     Mode(Mode),
+    Case,
+    Word,
     Fixed,
     All,
 }
@@ -308,6 +329,10 @@ struct App {
     focus: Focus,
     /// Match the query as plain text, not as a regex (-F / Ctrl-L).
     fixed: bool,
+    /// Match case (-s / Ctrl-Y); otherwise case is ignored.
+    case: bool,
+    /// Match whole words only (-w / Ctrl-D).
+    word: bool,
     /// The query the current results belong to.
     searched: String,
     mode: Mode,
@@ -399,6 +424,8 @@ impl App {
             globs: Input::default(),
             focus: Focus::Query,
             fixed: false,
+            case: false,
+            word: false,
             searched: String::new(),
             mode,
             files: Vec::new(),
@@ -515,7 +542,7 @@ impl App {
         let name_query = if folders { &query[..query.len() - 1] } else { &query };
         let name_query = if self.fixed { regex::escape(name_query) } else { name_query.to_string() };
         // Validate the regex once for both modes, so rga's errors are rarely about the query.
-        let re = match name_regex(&name_query) {
+        let re = match name_regex(&name_query, self.case, self.word) {
             Ok(re) => re,
             Err(e) => {
                 let msg = e.to_string();
@@ -576,7 +603,7 @@ impl App {
         });
     }
 
-    /// `rga` or `rg`, with `--all`, the file patterns and (for rga) `--fixed-strings` applied.
+    /// `rga` or `rg`, with `--all`, the file patterns and (for rga) how to match applied.
     fn command(&self, program: &str) -> Command {
         let mut cmd = Command::new(program);
         if self.all {
@@ -585,10 +612,23 @@ impl App {
         // Case-insensitive, as `*.pdf` should find `SCAN.PDF` too.
         // ponytail: split on spaces, so a pattern can't contain one; `?` stands in for it.
         cmd.args(self.globs.text.split_whitespace().map(|g| format!("--iglob={g}")));
-        if self.fixed && program == "rga" {
-            cmd.arg("--fixed-strings");
+        if program == "rga" {
+            cmd.args(self.match_args());
         }
         cmd
+    }
+
+    /// How rga matches the query: case, whole words, plain text. Explicit both ways, so a
+    /// ripgrep config with --smart-case doesn't change it.
+    fn match_args(&self) -> Vec<&'static str> {
+        let mut args = vec![if self.case { "--case-sensitive" } else { "--ignore-case" }];
+        if self.word {
+            args.push("--word-regexp");
+        }
+        if self.fixed {
+            args.push("--fixed-strings");
+        }
+        args
     }
 
     /// Runs `cmd` and sends whatever `parse` picks out of its output lines, then `Done`.
@@ -697,11 +737,9 @@ impl App {
         }
 
         let mut cmd = Command::new("rga");
-        cmd.args(["--json", "-n", "-m", PREVIEW_MAX_MATCHES]);
+        cmd.args(["--json", "-n", "-m", &PREVIEW_MAX_MATCHES.to_string()]);
         if hits > 0 {
-            if self.fixed {
-                cmd.arg("--fixed-strings");
-            }
+            cmd.args(self.match_args());
             cmd.args(["-C", "3", "--", &self.searched]); // hits with context
         } else {
             cmd.args(["-e", "^", "--"]); // name-only match: start of the (extracted) text
@@ -846,6 +884,7 @@ impl App {
 
     fn toggle_all(&mut self) {
         self.all = !self.all;
+        remember("all", self.all);
         self.cache = Default::default(); // cached results were found with the other setting
         self.listing = None;
         self.start_search();
@@ -874,12 +913,34 @@ impl App {
         self.list.select(Some(if down { (i + 1).min(last) } else { i.saturating_sub(1) }));
     }
 
+    /// Alt-↑/↓, the wheel over the list: scrolls it by `n` rows. The selection stays on its file
+    /// unless that would leave the view; then it moves along at the edge.
+    fn scroll_list(&mut self, down: bool, n: usize) {
+        let height = self.list_inner.height as usize;
+        let offset = self.list.offset();
+        let offset = if down { (offset + n).min(self.view.len().saturating_sub(height)) } else { offset.saturating_sub(n) };
+        *self.list.offset_mut() = offset;
+        if let Some(sel) = self.list.selected() {
+            let kept = sel.clamp(offset, (offset + height).saturating_sub(1));
+            if kept != sel {
+                self.touched = true;
+                self.list.select(Some(kept));
+            }
+        }
+    }
+
     fn scroll_preview(&mut self, down: bool, step: u16) {
         self.preview_scroll = if down {
             self.preview_scroll.saturating_add(step)
         } else {
             self.preview_scroll.saturating_sub(step)
         };
+    }
+
+    /// Tab, Shift-Tab, a click on a mode: switch to it, and remember it.
+    fn switch_mode(&mut self, mode: Mode) {
+        self.set_mode(mode);
+        remember_mode(mode);
     }
 
     fn set_mode(&mut self, mode: Mode) {
@@ -942,6 +1003,7 @@ impl App {
 
     fn resize(&mut self, delta: i16) {
         self.split = (self.split as i16 + delta).clamp(SPLIT.1 as i16, SPLIT.2 as i16) as u16;
+        save_config("split", &self.split.to_string());
     }
 
     /// The text field that has the focus.
@@ -993,13 +1055,21 @@ impl App {
         self.focus = Focus::Query;
     }
 
-    /// Ctrl-L: match the query as plain text (rg's -F) or as a regex.
-    fn toggle_fixed(&mut self) {
-        self.fixed = !self.fixed;
+    /// Ctrl-Y / Ctrl-D / Ctrl-L (or a click on its pill): match case, whole words, or the
+    /// query as plain text (rg's -s, -w, -F), or not, and search again.
+    fn toggle_match(&mut self, button: Button) {
+        let (on, word, yes, no) = match button {
+            Button::Case => (&mut self.case, "case", "matching case · ^y", "ignoring case · ^y"),
+            Button::Word => (&mut self.word, "word", "matching whole words only · ^d", "matching parts of words too · ^d"),
+            Button::Fixed => (&mut self.fixed, "plain", "matching the query as plain text · ^l", "matching the query as a regex · ^l"),
+            _ => return,
+        };
+        *on = !*on;
+        remember(word, *on);
+        let note = if *on { yes } else { no };
         self.cache = Default::default(); // cached results were found the other way
         self.start_search();
-        let how = if self.fixed { "as plain text" } else { "as a regex" };
-        self.notify(format!("matching the query {how} · ctrl-l"));
+        self.notify(note.into());
     }
 
     /// Shift-↓/↑: scrolls the preview to the next or previous hit line, a few rows below the top.
@@ -1043,6 +1113,7 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         if self.show_unread {
             // The list of unread files scrolls; Esc closes it, and so does any other key, which
             // then does what it always does.
@@ -1068,6 +1139,8 @@ impl App {
             KeyCode::Char('c') if ctrl => return true,
             KeyCode::Char('x') if ctrl => self.toggle_unread(),
             KeyCode::Enter => self.open_selected(),
+            KeyCode::Down if alt => self.scroll_list(true, 1),
+            KeyCode::Up if alt => self.scroll_list(false, 1),
             KeyCode::Down if shift => self.jump_to_hit(true),
             KeyCode::Up if shift => self.jump_to_hit(false),
             KeyCode::Down => self.move_selection(true),
@@ -1084,15 +1157,17 @@ impl App {
             }
             KeyCode::Char('s') if ctrl => self.cycle_sort(),
             KeyCode::Char('o') if ctrl => self.toggle_all(),
-            KeyCode::Char('l') if ctrl => self.toggle_fixed(),
+            KeyCode::Char('l') if ctrl => self.toggle_match(Button::Fixed),
+            KeyCode::Char('y') if ctrl => self.toggle_match(Button::Case),
+            KeyCode::Char('d') if ctrl => self.toggle_match(Button::Word),
             KeyCode::Char('f') if ctrl => self.toggle_focus(Focus::Filter),
             KeyCode::Char('g') if ctrl => self.toggle_focus(Focus::Globs),
             KeyCode::Char('r') if ctrl => {
                 self.reverse = !self.reverse;
                 self.resort();
             }
-            KeyCode::Tab => self.set_mode(self.mode.cycle(1)),
-            KeyCode::BackTab => self.set_mode(self.mode.cycle(MODES.len() - 1)),
+            KeyCode::Tab => self.switch_mode(self.mode.cycle(1)),
+            KeyCode::BackTab => self.switch_mode(self.mode.cycle(MODES.len() - 1)),
             KeyCode::Left if shift => self.resize(-5),
             KeyCode::Right if shift => self.resize(5),
             _ => {
@@ -1125,10 +1200,10 @@ impl App {
                     self.cycle_sort();
                 } else if let Some(&(_, button)) = self.buttons.iter().find(|(r, _)| r.contains(pos)) {
                     match button {
-                        Button::Mode(mode) if mode != self.mode => self.set_mode(mode),
+                        Button::Mode(mode) if mode != self.mode => self.switch_mode(mode),
                         Button::Mode(_) => {}
-                        Button::Fixed => self.toggle_fixed(),
                         Button::All => self.toggle_all(),
+                        b => self.toggle_match(b),
                     }
                 } else if self.message_rect.contains(pos) && !self.unread.is_empty() {
                     self.toggle_unread();
@@ -1151,13 +1226,16 @@ impl App {
                 let pct = left * 100 / self.body.width.max(1) as u32;
                 self.split = (pct as u16).clamp(SPLIT.1, SPLIT.2);
             }
-            MouseEventKind::Up(MouseButton::Left) => self.dragging = false,
+            MouseEventKind::Up(MouseButton::Left) if self.dragging => {
+                self.dragging = false;
+                save_config("split", &self.split.to_string());
+            }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = m.kind == MouseEventKind::ScrollDown;
                 if self.preview_area.contains(pos) {
                     self.scroll_preview(down, 3);
                 } else if self.list_area.contains(pos) {
-                    self.move_selection(down);
+                    self.scroll_list(down, 3);
                 }
             }
             _ => {}
@@ -1191,6 +1269,7 @@ impl App {
         let bad = self.query_error.is_some();
         let globs = self.field_title("^g", "files", &self.globs, self.focus == Focus::Globs, self.glob_error.is_some());
         let globs_w = globs.width() as u16;
+        let hint = self.field_hint("^g", self.focus == Focus::Globs, &self.globs, area.width, globs_w);
         let block = panel(if bad { RED } else { t.border })
             .title(pill("grepvine", INK, t.accent))
             .title_bottom(globs)
@@ -1198,12 +1277,12 @@ impl App {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let example = "e.g. *.pdf !old/".fg(t.muted).italic();
-        draw_field(frame, area, globs_w, &self.globs, self.focus == Focus::Globs, example);
+        draw_field(frame, area, globs_w, hint, &self.globs, self.focus == Focus::Globs, example);
 
         // The menu on the right, as roomy as the query allows (see QUERY_ROOM).
         let avail = inner.width.saturating_sub(2); // right of the prompt
         let width = |menu: &[(Span, Option<Button>)]| menu.iter().map(|(s, _)| s.width() as u16).sum::<u16>() + 2;
-        let mut menus: Vec<_> = (0..4).map(|level| self.search_menu(level)).collect();
+        let mut menus: Vec<_> = (0..5).map(|level| self.search_menu(level)).collect();
         let fit = |room: u16| menus.iter().position(|m| width(m) + room <= avail);
         let menu = match fit(QUERY_ROOM.0).or_else(|| fit(QUERY_ROOM.1)) {
             Some(level) => menus.swap_remove(level),
@@ -1237,8 +1316,9 @@ impl App {
         }
     }
 
-    /// The search bar's menu: modes, regex and all-files toggles, each with its key hint. Higher
-    /// levels are narrower: 1 drops the hints but `tab`, 2 drops that too, 3 shortens "all files".
+    /// The search bar's menu: modes, the case, whole-word, regex and all-files toggles, each with
+    /// its key hint. Higher levels are narrower: 1 drops the hints but `tab`, 2 drops that too, 3 shortens "all files",
+    /// 4 hides the case and whole-word toggles while they're off.
     fn search_menu(&self, level: usize) -> Vec<(Span<'static>, Option<Button>)> {
         let t = THEMES[self.theme];
         let pill = |text: String, lit: bool| if lit { text.fg(INK).bg(t.accent).bold() } else { text.fg(t.secondary) };
@@ -1254,9 +1334,22 @@ impl App {
         } else {
             menu.push(gap(1));
         }
-        // Lit while the query is a regex (the default), as in editors' search boxes.
-        menu.push((pill(" .* ".into(), !self.fixed), Some(Button::Fixed)));
-        menu.extend(if level == 0 { vec![gap(1), key("^l"), gap(3)] } else { vec![gap(2)] });
+        // As in editors' search boxes: match case, whole words, regex (lit while it is one, the
+        // default).
+        let toggles = [(" Aa ", self.case, Button::Case, "^y"), (" ab ", self.word, Button::Word, "^d"), (" .* ", !self.fixed, Button::Fixed, "^l")];
+        for (i, (label, lit, button, k)) in toggles.into_iter().enumerate() {
+            if level == 4 && !lit && button != Button::Fixed {
+                continue; // off, as by default
+            }
+            let label = pill(label.into(), lit);
+            menu.push((if button == Button::Word { label.underlined() } else { label }, Some(button)));
+            menu.extend(match (level, i) {
+                (0, 2) => vec![gap(1), key(k), gap(3)],
+                (0, _) => vec![gap(1), key(k), gap(2)],
+                (_, 2) => vec![gap(2)],
+                _ => vec![gap(1)],
+            });
+        }
         let (mark, what) = (if self.all { '✓' } else { '○' }, if level < 3 { "all files" } else { "all" });
         menu.push((pill(format!(" {mark} {what} "), self.all), Some(Button::All)));
         if level == 0 {
@@ -1292,6 +1385,7 @@ impl App {
         // The filter field sits in the bottom border; its text is drawn last (see the end).
         let filter = self.field_title("^f", "filter", &self.filter, self.focus == Focus::Filter, false);
         let filter_w = filter.width() as u16;
+        let hint = self.field_hint("^f", self.focus == Focus::Filter, &self.filter, area.width, filter_w);
         let block = panel(if self.dragging { t.accent } else { t.border })
             .title(Line::from(title))
             .title(sort.right_aligned())
@@ -1314,7 +1408,7 @@ impl App {
         } else {
             self.draw_rows(frame, block, area);
         }
-        draw_field(frame, area, filter_w, &self.filter, self.focus == Focus::Filter, "".into());
+        draw_field(frame, area, filter_w, hint, &self.filter, self.focus == Focus::Filter, "".into());
     }
 
     /// What the list says instead of results: why the query or a file pattern is invalid, or
@@ -1343,6 +1437,12 @@ impl App {
             return Some(vec![Line::raw(""), " Stopped before anything was found.".fg(t.secondary).into()]);
         }
         let mut lines = vec![Line::raw(""), " No matches.".fg(t.secondary).into(), Line::raw("")];
+        if self.case {
+            lines.push(Line::from(vec![" ".into(), key("^y"), " ignores case.".fg(t.muted)]));
+        }
+        if self.word {
+            lines.push(Line::from(vec![" ".into(), key("^d"), " also finds parts of words.".fg(t.muted)]));
+        }
         let globs = self.globs.text.split_whitespace().collect::<Vec<_>>().join(" ");
         if !globs.is_empty() {
             lines.push(Line::from(vec![" ".into(), key("^g"), " limits the search to ".fg(t.muted), globs.fg(t.secondary).bold(), ".".fg(t.muted)]));
@@ -1367,6 +1467,28 @@ impl App {
         } else {
             Line::from(vec![format!(" {key} ").fg(t.accent), format!("{name} ").fg(t.muted)])
         }
+    }
+
+    /// Right after a field's text: how to leave the field while it has the cursor,
+    /// how to get back into it while it has text. Shorter, then gone, rather than leave its text
+    /// under 12 cells (`width`: the panel's, `title_w`: the field title's).
+    fn field_hint(&self, key: &'static str, focused: bool, input: &Input, width: u16, title_w: u16) -> Line<'static> {
+        let t = THEMES[self.theme];
+        let (k, m) = (|s: &'static str| s.fg(t.accent).bold(), |s: &'static str| s.fg(t.muted));
+        let hints = if focused {
+            vec![
+                Line::from(vec![" ".into(), k(key), m(" back to query · "), k("esc"), m(" clear ")]),
+                Line::from(vec![" ".into(), k(key), m(" back · "), k("esc"), m(" clear ")]),
+                Line::from(vec![" ".into(), k(key), m(" back ")]),
+            ]
+        } else if !input.text.is_empty() {
+            vec![Line::from(vec![" ".into(), k(key), m(" edit ")])]
+        } else {
+            vec![]
+        };
+        // Corners, the title, the text, a cell of border on each side of the hint.
+        let fits = |l: &Line| 2 + title_w as usize + 12 + 2 + l.width() <= width as usize;
+        hints.into_iter().find(fits).unwrap_or_default()
     }
 
     /// The result rows of the list, inside `block`.
@@ -1398,25 +1520,33 @@ impl App {
         let end = (offset + height).min(shown);
         let items = self.view[offset..end].iter().map(|&j| &self.files[j]).zip(offset..).map(|(f, i)| {
             let (dir, base) = f.path.split_at(f.path.len() - basename(&f.path).len());
+            // The selected row is all in the title pill's text color, which suits its
+            // background (the same in the terminal theme), whatever the palette.
+            let sel = Some(i) == selected;
+            let fg = |c| if sel { t.title_fg } else { c };
             let mut spans = vec![badge(f), Span::raw(" ")];
             if column > 0 {
                 spans.push(match self.sort {
                     Sort::Size => {
                         let size = if f.dir { String::new() } else { human_size(f.size) };
-                        format!("{size:>column$} ").fg(t.secondary)
+                        format!("{size:>column$} ").fg(fg(t.secondary))
                     }
-                    Sort::Modified => format!("{:>column$} ", short_date(f.modified)).fg(t.secondary),
+                    Sort::Modified => format!("{:>column$} ", short_date(f.modified)).fg(fg(t.secondary)),
                     _ => {
                         let hits = if f.hits > 0 { f.hits.to_string() } else { String::new() };
-                        format!("{hits:>column$} ").fg(t.count)
+                        format!("{hits:>column$} ").fg(fg(t.count))
                     }
                 });
             }
-            let sel = Some(i) == selected;
-            spans.push(fit_dir(dir, base, room).fg(if sel { t.secondary } else { t.muted })); // muted is too dim on the bar
-            spans.push(if f.name_match { base.fg(t.hit).bold() } else if sel { base.fg(t.title_fg).bold() } else { Span::raw(base) });
+            spans.push(fit_dir(dir, base, room).fg(fg(t.muted)));
+            spans.push(match (f.name_match, sel) {
+                (true, true) => base.fg(t.title_fg).bold().underlined(), // the match color may not show on the bar
+                (true, false) => base.fg(t.hit).bold(),
+                (false, true) => base.fg(t.title_fg).bold(),
+                (false, false) => Span::raw(base),
+            });
             if f.dir {
-                spans.push("/".fg(t.muted));
+                spans.push("/".fg(fg(t.muted)));
             }
             // Row background as item style (not highlight_style), so the badge keeps its color.
             let item = ListItem::new(Line::from(spans));
@@ -1466,21 +1596,40 @@ impl App {
     fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
         let width = area.width.saturating_sub(2) as usize;
-        let mut lines: Vec<Line> = self.preview_rows(width).into_iter().map(|(line, _)| line).collect();
+        let rows = self.preview_rows(width);
+        let hit_rows: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1).collect();
+        let mut lines: Vec<Line> = rows.into_iter().map(|(line, _)| line).collect();
         if lines.is_empty() && !self.preview_loading && self.selected().is_some() {
             lines = wrap(&match &self.preview_error {
                 Some(e) => Line::from(e.as_str().fg(RED)),
                 None => Line::from("no text preview".fg(t.secondary).italic()),
             }, width, 0);
         }
+        // Not past the end.
+        let max = lines.len().saturating_sub(area.height.saturating_sub(2) as usize);
+        let scroll = self.preview_scroll.min(max.try_into().unwrap_or(u16::MAX));
         let name = self.selected().map_or("preview", |f| basename(&f.path));
         let mut block = panel(if self.dragging { t.accent } else { t.border }).title(pill(name, t.title_fg, t.title));
         if self.preview_loading {
             block = block.title(Line::from("loading… ".fg(t.accent).italic()).right_aligned());
+        } else if let Some(hits) = self.selected().map(|f| f.hits).filter(|&n| n > 0) {
+            // "12 hits · 3/9": rga's count, then which hit line is near the top (the one
+            // Shift-↓/↑ last jumped to) of the hit lines shown, or that rga stopped at the cap.
+            let n = hit_rows.len();
+            // At the top that's the first, even with more hit lines in the margin above it.
+            let reached = hit_rows.iter().filter(|&&i| i.saturating_sub(HIT_MARGIN) <= scroll as usize).count();
+            let at = if scroll == 0 { 1 } else { reached.max(1) };
+            let place = if n >= PREVIEW_MAX_MATCHES { format!("first {n} lines") } else { format!("{at}/{n}") };
+            let count = format!("{hits} hit{}", if hits == 1 { "" } else { "s" });
+            let full = Line::from(vec![format!(" {count}").fg(t.count).bold(), " · ".fg(t.muted), place.fg(t.secondary), " ".into()]);
+            let short = Line::from(vec![format!(" {count} ").fg(t.count).bold()]);
+            // Corners, the name pill and a cell of border before each title.
+            let fits = |l: &Line| 4 + name.width() + 2 + l.width() <= area.width as usize;
+            let options = if n > 0 { vec![full, short] } else { vec![short] }; // no hit lines (yet)
+            if let Some(l) = options.into_iter().find(fits) {
+                block = block.title(l.right_aligned());
+            }
         }
-        // Not past the end.
-        let max = lines.len().saturating_sub(area.height.saturating_sub(2) as usize);
-        let scroll = self.preview_scroll.min(max.try_into().unwrap_or(u16::MAX));
         frame.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), area);
         self.preview_scroll = scroll;
     }
@@ -1515,7 +1664,7 @@ impl App {
         let right = match &self.message {
             Some((text, color, _)) => Line::from(pill(text, INK, *color)),
             None => {
-                let keys = [("⏎", "open"), ("⇧↑↓", "next hit"), ("⇧←→", "resize"), ("pgup/dn", "scroll"), ("^t", "theme"), ("esc", "quit")];
+                let keys = [("⏎", "open"), ("⇧↑↓", "next hit"), ("⇧←→", "resize"), ("pgup/dn", "scroll"), ("^t", "theme"), ("esc", if self.focus == Focus::Query { "quit" } else { "clear" })];
                 let mut spans = Vec::new();
                 for (i, (key, what)) in keys.into_iter().enumerate() {
                     if i > 0 {
@@ -1669,15 +1818,16 @@ fn panel<'a>(border: Color) -> Block<'a> {
         .border_style(Style::new().fg(border))
 }
 
-/// The text of a field in the bottom border of `area`, past its title (`title_w` cells, see
-/// `App::field_title`), up to one cell of border before the corner; scrolls like the query.
-/// `example` shows while it's empty and focused.
-fn draw_field(frame: &mut Frame, area: Rect, title_w: u16, input: &Input, focused: bool, example: Span) {
+/// The text of a field in the bottom border of `area`, after its title (`title_w` cells, see
+/// `App::field_title`) and followed by its hint (`App::field_hint`), leaving a cell of border
+/// before the corner; scrolls like the query. `example` shows while it's empty and focused.
+fn draw_field(frame: &mut Frame, area: Rect, title_w: u16, hint: Line, input: &Input, focused: bool, example: Span) {
     if !focused && input.text.is_empty() {
         return;
     }
+    let hint_w = hint.width() as u16;
     let x = area.x + 1 + title_w;
-    let room = area.right().saturating_sub(x + 2);
+    let room = area.right().saturating_sub(x + 2 + hint_w);
     let col = input.text[..input.cursor].width() as u16;
     let scroll = col.saturating_sub(room.saturating_sub(1));
     let y = area.bottom().saturating_sub(1);
@@ -1685,6 +1835,7 @@ fn draw_field(frame: &mut Frame, area: Rect, title_w: u16, input: &Input, focuse
     let line = Line::from(vec![text, " ".into()]); // a space before the border goes on
     let w = (line.width() as u16 - scroll).min(room);
     frame.render_widget(Paragraph::new(line).scroll((0, scroll)), Rect::new(x, y, w, 1));
+    frame.render_widget(hint, Rect::new(x + w, y, hint_w, 1));
     if focused {
         frame.set_cursor_position((x + col - scroll, y));
     }
@@ -1971,25 +2122,12 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The query as a regex, with smart case like rga: case-insensitive unless it has uppercase.
-fn name_regex(query: &str) -> Result<Regex, regex::Error> {
-    RegexBuilder::new(query).case_insensitive(!has_uppercase(query)).build()
-}
-
-/// An uppercase letter outside escapes, as rg's smart case sees it: `\S`, `\W`, `\pL` and
-/// `\p{Lu}` don't count, `\\A` does (the backslash is escaped, the A is a literal).
-fn has_uppercase(regex: &str) -> bool {
-    let mut chars = regex.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if matches!(chars.next(), Some('p' | 'P')) && chars.next() == Some('{') {
-                chars.find(|&c| c == '}');
-            }
-        } else if c.is_uppercase() {
-            return true;
-        }
-    }
-    false
+/// The query as a regex for name search, matching like rga with `-s` (`case`) and `-w`
+/// (`word`: as rg does it, between non-word characters or the ends).
+fn name_regex(query: &str, case: bool, word: bool) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(query).build()?; // errors about the query, not the wrapping below
+    let query = if word { format!(r"(?:^|\W)(?:{query})(?:$|\W)") } else { query.to_string() };
+    RegexBuilder::new(&query).case_insensitive(!case).build()
 }
 
 /// A path to pass to a program without `--`: `-x.pdf` would read as an option, `./-x.pdf` doesn't.
@@ -2113,8 +2251,12 @@ fn missing_tools() -> Vec<&'static str> {
     ["rga", "rg"].into_iter().filter(|name| !on_path(name)).collect()
 }
 
-/// Remembered settings (theme, sort): $XDG_CONFIG_HOME/grepvine/NAME or ~/.config/grepvine/NAME.
+/// Remembered settings (theme, sort, search, split): $XDG_CONFIG_HOME/grepvine/NAME or
+/// ~/.config/grepvine/NAME. None in tests, which must not touch the user's settings.
 fn config_file(name: &str) -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute()) // the XDG spec: ignore an empty or relative one
@@ -2131,6 +2273,29 @@ fn save_config(name: &str, value: &str) {
         let _ = fs::create_dir_all(file.parent().unwrap()); // best effort
         let _ = fs::write(file, value);
     }
+}
+
+/// The mode and toggles remembered in `search`, e.g. "names all case": the mode's name and
+/// the toggles that are on (all, case, word, plain).
+const MODE_WORDS: [&str; 3] = ["contents", "names", "both"];
+
+/// Remembers that toggle `word` was turned on or off, leaving the rest as saved (not as it is
+/// now, which may come from options for this run).
+fn remember(word: &str, on: bool) {
+    let saved = load_config("search").unwrap_or_default();
+    save_config("search", &updated_words(&saved, &[word], on.then_some(word)));
+}
+
+fn remember_mode(mode: Mode) {
+    let saved = load_config("search").unwrap_or_default();
+    save_config("search", &updated_words(&saved, &MODE_WORDS, Some(&mode.label().to_lowercase())));
+}
+
+/// `saved` without the words in `drop`, plus `add`.
+fn updated_words(saved: &str, drop: &[&str], add: Option<&str>) -> String {
+    let mut words: Vec<&str> = saved.split_whitespace().filter(|w| !drop.contains(w)).collect();
+    words.extend(add);
+    words.join(" ")
 }
 
 fn find_sort(key: &str) -> Option<Sort> {
@@ -2172,7 +2337,10 @@ struct Args {
     reverse: bool,
     all: bool,
     fixed: bool,
+    case: bool,
+    word: bool,
     globs: String,
+    split: u16,
 }
 
 fn parse_args() -> Args {
@@ -2181,7 +2349,10 @@ fn parse_args() -> Args {
     // --sort replaces the remembered order (including its direction); -r flips either.
     let (mut sort, mut reverse) = load_config("sort").as_deref().and_then(parse_sort).unwrap_or((Sort::Hits, false));
     let mut cli_reverse = false;
-    let (mut all, mut fixed) = (false, false);
+    // Options turn toggles on and pick the mode for this run; otherwise the remembered ones.
+    let search = load_config("search").unwrap_or_default();
+    let saved = |w: &str| search.split_whitespace().any(|s| s == w);
+    let (mut all, mut fixed, mut case, mut word) = (saved("all"), saved("plain"), saved("case"), saved("word"));
     let (mut words, mut globs) = (Vec::new(), Vec::new());
     let mut args = split_flags(std::env::args().skip(1)).into_iter();
     while let Some(arg) = args.next() {
@@ -2201,6 +2372,8 @@ fn parse_args() -> Args {
             "-r" | "--reverse" => cli_reverse = true,
             "-a" | "--all" => all = true,
             "-F" | "--fixed-strings" => fixed = true,
+            "-s" | "--case-sensitive" => case = true,
+            "-w" | "--word-regexp" => word = true,
             "-g" | "--glob" => globs.push(args.next().unwrap_or_default()),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -2227,9 +2400,12 @@ fn parse_args() -> Args {
     let mode = match (contents, names) {
         (true, true) => Mode::Both,
         (false, true) => Mode::Names,
-        _ => Mode::Contents,
+        (true, false) => Mode::Contents,
+        _ => MODES.into_iter().zip(MODE_WORDS).find(|&(_, w)| saved(w)).map_or(Mode::Contents, |(m, _)| m),
     };
-    Args { mode, query: words.join(" "), theme, sort, reverse: reverse != cli_reverse, all, fixed, globs: globs.join(" ") }
+    let split = load_config("split").and_then(|s| s.trim().parse().ok()).map_or(SPLIT.0, |p: u16| p.clamp(SPLIT.1, SPLIT.2));
+    let (query, globs, reverse) = (words.join(" "), globs.join(" "), reverse != cli_reverse);
+    Args { mode, query, theme, sort, reverse, all, fixed, case, word, globs, split }
 }
 
 /// Set by SIGTERM or SIGINT: quit through the normal path, which restores the terminal.
@@ -2273,11 +2449,36 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
 
         // Handle every pending event before the next draw (keeps pastes and drags snappy).
-        let mut timeout = Duration::from_millis(30);
-        while event::poll(timeout)? {
+        let (mut timeout, mut next) = (Duration::from_millis(30), None);
+        while next.is_some() || event::poll(timeout)? {
             timeout = Duration::ZERO;
             dirty = true; // any event, including a resize
-            match event::read()? {
+            let mut ev = match next.take() {
+                Some(ev) => ev,
+                None => event::read()?,
+            };
+            // An Esc that comes together with another key is that key with Alt (nobody presses
+            // Esc that fast). With Option as Meta, ⌥↓ arrives as Esc Esc [ B, which crossterm
+            // reads as Esc, '[', 'B': Esc alone would quit, so put Alt+↓ back together.
+            if let Event::Key(k) = ev
+                && (k.code, k.modifiers, k.kind) == (KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Press)
+                && event::poll(Duration::ZERO)?
+            {
+                match event::read()? {
+                    Event::Key(mut key) if key.kind == KeyEventKind::Press => {
+                        key.modifiers |= KeyModifiers::ALT;
+                        if matches!(key.code, KeyCode::Char('[' | 'O')) && event::poll(Duration::ZERO)? {
+                            match event::read()? {
+                                Event::Key(k) if csi_key(k.code).is_some() => key.code = csi_key(k.code).unwrap(),
+                                other => next = Some(other),
+                            }
+                        }
+                        ev = Event::Key(key);
+                    }
+                    other => next = Some(other),
+                }
+            }
+            match ev {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if app.handle_key(key) {
                         return Ok(());
@@ -2299,6 +2500,19 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     }
 }
 
+/// The key that ends an arrow-key escape sequence (`Esc [ B` is ↓).
+fn csi_key(c: KeyCode) -> Option<KeyCode> {
+    Some(match c {
+        KeyCode::Char('A') => KeyCode::Up,
+        KeyCode::Char('B') => KeyCode::Down,
+        KeyCode::Char('C') => KeyCode::Right,
+        KeyCode::Char('D') => KeyCode::Left,
+        KeyCode::Char('H') => KeyCode::Home,
+        KeyCode::Char('F') => KeyCode::End,
+        _ => return None,
+    })
+}
+
 fn main() -> io::Result<()> {
     let args = parse_args();
     let missing = missing_tools();
@@ -2314,7 +2528,8 @@ fn main() -> io::Result<()> {
         std::process::exit(1);
     }
     let mut app = App::new(args.query, args.mode);
-    (app.theme, app.sort, app.reverse, app.all, app.fixed) = (args.theme, args.sort, args.reverse, args.all, args.fixed);
+    (app.theme, app.sort, app.reverse, app.all) = (args.theme, args.sort, args.reverse, args.all);
+    (app.fixed, app.case, app.word, app.split) = (args.fixed, args.case, args.word, args.split);
     app.globs = Input::new(args.globs);
     handle_quit_signals();
     app.start_search();
@@ -2413,15 +2628,24 @@ mod tests {
     }
 
     #[test]
-    fn name_matching_is_smart_case_on_basename() {
-        let lower = name_regex("report").unwrap();
-        assert!(lower.is_match(basename("docs/Q3-Report.pdf")));
-        assert!(!lower.is_match(basename("report/notes.md"))); // directory doesn't count
-        assert!(!name_regex("Report").unwrap().is_match(basename("report.pdf")));
-        assert!(name_regex("(").is_err());
-        // Escapes aren't uppercase, as in rga (checked): `\Dfoo` finds "xFOO".
-        assert!(name_regex(r"\Dfoo").unwrap().is_match("xFOO"));
-        assert!(!has_uppercase(r"\W\D\pL\p{Lu}x") && has_uppercase(r"\\A") && has_uppercase(r"\p{L}A"));
+    fn case_and_whole_words_match_like_rga() {
+        let re = |q, case, word| name_regex(q, case, word).unwrap();
+        assert!(re("report", false, false).is_match(basename("docs/Q3-Report.pdf")));
+        assert!(!re("report", false, false).is_match(basename("report/notes.md"))); // directory doesn't count
+        assert!(re("Report", false, false).is_match("report.pdf")); // case is ignored, even with uppercase
+        assert!(!re("report", true, false).is_match("Report.pdf") && re("Report", true, false).is_match("Report.pdf"));
+        // Whole words: between non-word characters or the ends; `_` and digits are word characters.
+        assert!(re("plan", false, true).is_match("my plan.md") && re("plan", false, true).is_match("plan"));
+        assert!(!re("plan", false, true).is_match("plans.md") && !re("plan", false, true).is_match("my_plan"));
+        assert!(re("a|plan", false, true).is_match("plan-b")); // the whole alternation is wrapped
+        assert!(re(&regex::escape("c++"), false, true).is_match("c++ notes")); // ends in a non-word char
+        assert!(name_regex("(", false, true).unwrap_err().to_string().contains("unclosed group"));
+        // rga gets the same, explicitly (a ripgrep config may say --smart-case).
+        let mut app = App::new("q".into(), Mode::Contents);
+        assert_eq!(app.match_args(), ["--ignore-case"]);
+        (app.case, app.word, app.fixed) = (true, true, true);
+        assert_eq!(app.command("rga").get_args().collect::<Vec<_>>(), ["--case-sensitive", "--word-regexp", "--fixed-strings"]);
+        assert_eq!(app.command("rg").get_args().count(), 0); // rg --files has no pattern
     }
 
     #[test]
@@ -2453,7 +2677,7 @@ mod tests {
 
     #[test]
     fn name_search_finds_directories_once() {
-        let re = name_regex("plan").unwrap();
+        let re = name_regex("plan", false, false).unwrap();
         let mut seen = HashSet::new();
         let paths = |msgs: Vec<Msg>| {
             msgs.into_iter()
@@ -2565,6 +2789,33 @@ mod tests {
     }
 
     #[test]
+    fn preview_border_counts_hits() {
+        let mut app = App::new("q".into(), Mode::Contents);
+        let Msg::Found(f) = found("a.txt".into(), 12, false) else { unreachable!() };
+        app.files.push(f);
+        app.view.push(0);
+        app.list.select(Some(0));
+        let hit = |n| PreviewLine { number: Some(n), text: "x".into(), hits: if n % 5 == 0 { vec![(0, 1)] } else { vec![] } };
+        app.preview = (1..=30).map(hit).collect(); // hit lines 5, 10, …, 30
+        let top = |app: &mut App, width| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 8)).unwrap();
+            terminal.draw(|f| app.draw_preview(f, Rect::new(0, 0, width, 8))).unwrap();
+            (0..width).map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_string()).collect::<String>()
+        };
+        assert!(top(&mut app, 40).ends_with("─ 12 hits · 1/6 ╮"), "{}", top(&mut app, 40));
+        app.preview[1].hits = vec![(0, 1)]; // a second hit line within the top margin
+        assert!(top(&mut app, 40).ends_with(" 12 hits · 1/7 ╮"));
+        app.preview[1].hits.clear();
+        app.preview_area = Rect::new(0, 0, 40, 8);
+        app.jump_to_hit(true); // to hit line 5, already counted: it was on screen from the start
+        app.jump_to_hit(true);
+        assert!(top(&mut app, 40).ends_with(" 12 hits · 2/6 ╮"));
+        assert!(top(&mut app, 22).ends_with(" 12 hits ╮")); // narrow: the count alone
+        app.preview = (1..=PREVIEW_MAX_MATCHES as u64).map(|n| PreviewLine { number: Some(n), text: "x".into(), hits: vec![(0, 1)] }).collect();
+        assert!(top(&mut app, 50).ends_with(" 12 hits · first 300 lines ╮"));
+    }
+
+    #[test]
     fn lines_that_arent_utf8_are_skipped_not_the_end() {
         let _serial = serial();
         let mut app = App::new(String::new(), Mode::Names);
@@ -2636,7 +2887,7 @@ mod tests {
     #[test]
     fn click_areas_cover_their_labels_at_any_width() {
         // Width, whether "all files" is shortened, and how much of the query shows (it scrolls).
-        for (width, short, query) in [(120, false, 50), (80, false, 17), (66, true, 17), (60, true, 11), (40, true, 33)] {
+        for (width, short, query) in [(120, false, 32), (80, false, 15), (66, true, 17), (60, true, 11), (40, true, 33)] {
             for all in [false, true] {
                 let mut app = App::new("x".repeat(60), Mode::Names);
                 app.all = all;
@@ -2654,6 +2905,12 @@ mod tests {
                 let what = if short { "all" } else { "all files" };
                 assert_eq!(label(Button::All).unwrap(), format!(" {} {what} ", if all { '✓' } else { '○' }));
                 assert_eq!(label(Button::Fixed).unwrap(), " .* ");
+                let toggles = (label(Button::Case), label(Button::Word));
+                if width > 66 {
+                    assert_eq!(toggles, (Some(" Aa ".into()), Some(" ab ".into())));
+                } else {
+                    assert_eq!(toggles, (None, None)); // off, so hidden when narrow
+                }
                 for m in MODES {
                     assert_eq!(label(Button::Mode(m)).unwrap(), format!(" {} ", m.label()));
                 }
@@ -2675,6 +2932,61 @@ mod tests {
         let bottom: String = (0..30).map(|x| buf[(x, 5)].symbol()).collect();
         assert!(bottom.starts_with("╰ filter ❯ ") && bottom.contains("xyz ─╯"), "{bottom}");
         terminal.backend_mut().assert_cursor_position((28 - 1, 5)); // after "z", before " ─╯"
+    }
+
+    #[test]
+    fn remembering_a_setting_keeps_the_others() {
+        assert_eq!(updated_words("", &["case"], Some("case")), "case");
+        assert_eq!(updated_words("names all case", &["case"], None), "names all");
+        assert_eq!(updated_words("names all", &MODE_WORDS, Some("both")), "all both");
+        assert_eq!(updated_words("case case", &["case"], Some("case")), "case"); // no duplicates
+    }
+
+    #[test]
+    fn fields_say_how_to_leave_them() {
+        let mut app = App::new("q".into(), Mode::Contents);
+        let bottom = |app: &mut App, width| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 12)).unwrap();
+            terminal.draw(|f| app.draw_search(f, Rect::new(0, 0, width, 3))).unwrap();
+            (0..width).map(|x| terminal.backend().buffer()[(x, 2)].symbol().to_string()).collect::<String>()
+        };
+        assert!(bottom(&mut app, 80).starts_with("╰ ^g files ─") && !bottom(&mut app, 80).contains("back"));
+        app.focus = Focus::Globs;
+        let row = bottom(&mut app, 80);
+        assert!(row.starts_with("╰ files ❯ e.g. *.pdf !old/  ^g back to query · esc clear ─"), "{row}");
+        assert!(bottom(&mut app, 50).contains("!old/  ^g back · esc clear ─"));
+        assert!(bottom(&mut app, 36).contains("!old ^g back ─")); // the example cut short
+        assert!(!bottom(&mut app, 30).contains("^g back")); // no room: 12 cells for the text first
+        (app.focus, app.globs) = (Focus::Query, Input::new("*.pdf".into()));
+        assert!(bottom(&mut app, 80).starts_with("╰ files ❯ *.pdf  ^g edit ─")); // how to get back in
+    }
+
+    #[test]
+    fn scrolling_the_list_keeps_the_selection_while_it_can() {
+        use KeyModifiers as M;
+        let mut app = App::new("q".into(), Mode::Contents);
+        for i in 0..20 {
+            app.add(hit(&format!("f{i:02}.txt"), 1, 1));
+        }
+        app.sort_files();
+        app.list_inner = Rect::new(1, 1, 20, 5);
+        app.list.select(Some(2));
+        app.list_area = Rect::new(0, 0, 22, 7);
+        let wheel_down = |app: &mut App| {
+            app.handle_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: 2, row: 2, modifiers: M::NONE })
+        };
+        let state = |app: &App| (app.list.offset(), app.list.selected().unwrap());
+        wheel_down(&mut app);
+        assert_eq!(state(&app), (3, 3)); // the wheel scrolls 3 rows; row 2 left the view, so it moves along
+        app.handle_key(KeyEvent::new(KeyCode::Up, M::ALT));
+        assert_eq!(state(&app), (2, 3)); // still in view: stays
+        for _ in 0..10 {
+            wheel_down(&mut app);
+        }
+        assert_eq!(state(&app), (15, 15)); // no further than the end
+        app.handle_key(KeyEvent::new(KeyCode::Up, M::ALT));
+        assert_eq!(state(&app), (14, 15));
+        assert!(app.touched);
     }
 
     #[test]
@@ -2722,10 +3034,10 @@ mod tests {
         // rg's complaint (here from `rg --files`, whose other errors are dropped) shows as such.
         app.start_search();
         let start = Instant::now();
-        while app.pending > 0 && start.elapsed() < Duration::from_secs(10) {
+        // The error comes from the stderr thread, so it may arrive after Done.
+        while (app.pending > 0 || app.glob_error.is_none()) && start.elapsed() < Duration::from_secs(10) {
             app.receive();
         }
-        app.receive(); // the error may arrive after Done
         assert_eq!(app.glob_error.as_deref(), Some("unclosed character class; missing ']'"));
         assert!(app.search_error.is_none());
         press(&mut app, KeyCode::Esc, M::NONE);
@@ -2828,7 +3140,7 @@ mod tests {
         app.start_search();
         assert!(app.query_error.is_none() && app.pending == 1);
         let mut cmd = app.command("rga");
-        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--fixed-strings"]);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--ignore-case", "--fixed-strings"]);
         cmd = app.command("rg"); // rg --files has no pattern
         assert_eq!(cmd.get_args().count(), 0);
         // A file found only by name still previews its start (`-e ^` isn't taken literally).

@@ -22,7 +22,7 @@ Manually integrating rga with fzf is clunky. `ff.sh` holds the Bash function thi
 
 - **Language/framework:** Rust + Ratatui (crossterm backend). Rust starts in a few ms; the real latency is rga itself. No async runtime: one reader thread per subprocess, results over `std::sync::mpsc`.
 - **Content search:** spawn `rga --json` instead of reimplementing extraction. We get every rga adapter plus rga's extraction cache for free, and one stream carries both the file list and the match offsets for highlighting. Add `-n` for line numbers; PDF lines come prefixed with `Page N:`.
-- **Name search:** `rg --files` (same file set as rga: respects .gitignore, skips hidden), filtered in-process by the `regex` crate on the basename, smart case like rga.
+- **Name search:** `rg --files` (same file set as rga: respects .gitignore, skips hidden), filtered in-process by the `regex` crate on the basename, matching like rga (case ignored unless `-s`, whole words with `-w`).
 - **rga is run, not bundled:** it shells out to pdftotext, pandoc etc. anyway, has no stable library API, and is AGPL. grepvine checks PATH for `rga`/`rg` at startup instead.
 - **Process handling:** debounce typing (100 ms), tag results with a search generation, and kill the previous search's whole process group (rga spawns rg, which spawns rga-preproc).
 - **Icons:** terminals can't draw bundled images without kitty/sixel; use colored text badges (` PDF `), optionally Nerd Font glyphs.
@@ -41,6 +41,10 @@ Manually integrating rga with fzf is clunky. `ff.sh` holds the Bash function thi
 8. ✅ Directories in name search (` DIR ` badge; a trailing `/` in the query, e.g. `plan/`, limits name search to folders, hinted on the empty screen; the preview lists the files inside; Enter opens it in Finder / the file manager). `-a`/`--all` and Ctrl-O (or a click on "all files") include ignored and hidden files, `.git` excluded. Startup check for `rga`/`rg` with install hint.
 9. ✅ Polish: Shift-↓/↑ jump between hits in the preview (plain n/N would type into the query); Ctrl-L / `-F` / a click on `.*` matches the query as plain text; Ctrl-F fuzzy-filters the result list (fzf-style, in the list's bottom border; Esc clears it); double-click opens; sorting by size or date shows that column in the list instead of hit counts.
 10. ✅ File patterns (`-g` / Ctrl-G, `--iglob` each, in the search bar's bottom border; bad globs turn it red); Ctrl-C stops a running search and keeps what it found; Ctrl-X / a click on the footer error lists every file rga couldn't read, with why; invalid regexes and empty results explain themselves in the list (with what to try next); preview wraps with continuation rows indented past the line numbers; brighter selection bar.
+11. ✅ Editor-style match toggles, both off at start: `Aa` match case (Ctrl-Y, `-s`; off = always ignore case, replacing smart case) and `ab` whole words (Ctrl-D, `-w`), as pills next to `.*`.
+12. ✅ Focused fields say how to leave them (`^g back to query · esc clear`, shorter when narrow); ⌥↑/↓ and the wheel scroll the list without moving the selection unless it would leave the view.
+13. ✅ `terminal` theme (the terminal's 16 colors, for light backgrounds and custom schemes); everything changed in the TUI is remembered (mode, toggles, panel width, besides theme and sort), command-line options only for one run; tests no longer write the user's config.
+14. ✅ The preview's top border counts hits (`12 hits · 3/9`, or `first 300 lines` at the cap), whatever the sort; field hints sit right after the field's text instead of at the far right.
 
 ## Name
 
