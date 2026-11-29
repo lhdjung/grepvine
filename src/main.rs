@@ -102,7 +102,7 @@ const THEMES: [Theme; 4] = [
         secondary: rgb(0xD2C8F5),
         muted: rgb(0x8C82B4),
         count: rgb(0xA99BE0),
-        selected: rgb(0x2E1F57),
+        selected: rgb(0x4A2A8A),
     },
     Theme {
         name: "lagoon", // sky blue with amber
@@ -115,7 +115,7 @@ const THEMES: [Theme; 4] = [
         secondary: rgb(0xBFD7F2),
         muted: rgb(0x7F98B5),
         count: rgb(0xFCD34D),
-        selected: rgb(0x1E3A5F),
+        selected: rgb(0x2F5FA8),
     },
     Theme {
         name: "vintage", // wine, coral and gold
@@ -128,7 +128,7 @@ const THEMES: [Theme; 4] = [
         secondary: rgb(0xF2D3C4),
         muted: rgb(0xA88A85),
         count: rgb(0xFFD866),
-        selected: rgb(0x4A2A33),
+        selected: rgb(0x8C3B4A),
     },
     Theme {
         name: "brass", // gold on slate teal
@@ -141,7 +141,7 @@ const THEMES: [Theme; 4] = [
         secondary: rgb(0xCDE3E3),
         muted: rgb(0x86A3AB),
         count: rgb(0xE9C46A),
-        selected: rgb(0x1F3A44),
+        selected: rgb(0x2A5D6B),
     },
 ];
 const INK: Color = rgb(0x1C1B22); // text on light pills
@@ -1412,14 +1412,15 @@ impl App {
                     }
                 });
             }
-            spans.push(fit_dir(dir, base, room).fg(t.muted));
-            spans.push(if f.name_match { base.fg(t.hit).bold() } else { Span::raw(base) });
+            let sel = Some(i) == selected;
+            spans.push(fit_dir(dir, base, room).fg(if sel { t.secondary } else { t.muted })); // muted is too dim on the bar
+            spans.push(if f.name_match { base.fg(t.hit).bold() } else if sel { base.fg(t.title_fg).bold() } else { Span::raw(base) });
             if f.dir {
                 spans.push("/".fg(t.muted));
             }
             // Row background as item style (not highlight_style), so the badge keeps its color.
             let item = ListItem::new(Line::from(spans));
-            if Some(i) == selected { item.style(Style::new().bg(t.selected)) } else { item }
+            if sel { item.style(Style::new().bg(t.selected)) } else { item }
         });
         let list = List::new(items)
             .block(block)
