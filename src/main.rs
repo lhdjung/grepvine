@@ -40,6 +40,8 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const TAB_WIDTH: usize = 4;
 /// Max matching lines rga returns for one preview.
 const PREVIEW_MAX_MATCHES: usize = 300;
+/// Bytes of a preview line shown (around its first hit); see `clip_line`.
+const PREVIEW_LINE_MAX: usize = 4096;
 /// How long name searches reuse the folder listing (`rg --files`) instead of walking it again.
 const LISTING_TTL: Duration = Duration::from_secs(30);
 /// Room the query keeps before the mode menu drops its key hints (and, if that's not enough,
@@ -2063,7 +2065,31 @@ fn parse_preview(line: &str) -> Option<Msg> {
         })
         .filter(|(a, b)| b > a) // the `^` of a name-only preview matches empty strings
         .collect();
+    let (text, hits) = clip_line(text, hits);
     Some(Msg::Preview(PreviewLine { number: data["line_number"].as_u64(), text, hits }))
+}
+
+/// Cuts a line longer than PREVIEW_LINE_MAX down to that many bytes, starting a little before
+/// its first hit, with "…" where text was cut. The preview re-wraps every line on each draw, so
+/// a minified file's one 5 MB line would otherwise take 100 ms per frame.
+fn clip_line(text: String, hits: Vec<(usize, usize)>) -> (String, Vec<(usize, usize)>) {
+    if text.len() <= PREVIEW_LINE_MAX {
+        return (text, hits);
+    }
+    let first = hits.iter().map(|h| h.0).min().unwrap_or(0);
+    let mut start = first.saturating_sub(PREVIEW_LINE_MAX / 8); // some context before the hit
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (start + PREVIEW_LINE_MAX).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lead = if start > 0 { "…" } else { "" };
+    let tail = if end < text.len() { "…" } else { "" };
+    let hits = hits.into_iter().filter(|&(a, b)| a >= start && b <= end);
+    let hits = hits.map(|(a, b)| (a - start + lead.len(), b - start + lead.len())).collect();
+    (format!("{lead}{}{tail}", &text[start..end]), hits)
 }
 
 /// A line's raw bytes as display text: tabs go to the next stop, other control chars become
@@ -2452,7 +2478,6 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         let (mut timeout, mut next) = (Duration::from_millis(30), None);
         while next.is_some() || event::poll(timeout)? {
             timeout = Duration::ZERO;
-            dirty = true; // any event, including a resize
             let mut ev = match next.take() {
                 Some(ev) => ev,
                 None => event::read()?,
@@ -2478,6 +2503,9 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     other => next = Some(other),
                 }
             }
+            // Any event redraws (a resize too), except mouse movement: mouse capture reports
+            // every move, and nothing reacts to it.
+            dirty |= !matches!(ev, Event::Mouse(MouseEvent { kind: MouseEventKind::Moved, .. }));
             match ev {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if app.handle_key(key) {
@@ -2613,6 +2641,23 @@ mod tests {
         assert_eq!(l.text, "café hello latin1");
         assert_eq!(&l.text[l.hits[0].0..l.hits[0].1], "latin1");
         assert_eq!(base64_decode("aGk=").unwrap(), b"hi");
+    }
+
+    #[test]
+    fn long_preview_lines_are_cut_around_the_first_hit() {
+        let short = ("short".to_string(), vec![(0, 5)]);
+        assert_eq!(clip_line(short.0.clone(), short.1.clone()), short);
+        // A hit deep inside a long line of multibyte chars, and one too far after it.
+        let text = format!("{}needle{}needle", "ü".repeat(10_000), "ü".repeat(10_000));
+        let (a, b) = (20_000, 40_006);
+        let (clipped, hits) = clip_line(text.clone(), vec![(a, a + 6), (b, b + 6)]);
+        assert!(clipped.starts_with('…') && clipped.ends_with('…'));
+        assert!(clipped.len() <= PREVIEW_LINE_MAX + 2 * '…'.len_utf8());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(&clipped[hits[0].0..hits[0].1], "needle");
+        // No hits (a context line): its start.
+        let (clipped, _) = clip_line(text, vec![]);
+        assert!(clipped.starts_with('ü') && clipped.ends_with('…'));
     }
 
     #[test]

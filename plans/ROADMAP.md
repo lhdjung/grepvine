@@ -21,7 +21,7 @@ Manually integrating rga with fzf is clunky. `ff.sh` holds the Bash function thi
 ## Decisions
 
 - **Language/framework:** Rust + Ratatui (crossterm backend). Rust starts in a few ms; the real latency is rga itself. No async runtime: one reader thread per subprocess, results over `std::sync::mpsc`.
-- **Content search:** spawn `rga --json` instead of reimplementing extraction. We get every rga adapter plus rga's extraction cache for free, and one stream carries both the file list and the match offsets for highlighting. Add `-n` for line numbers; PDF lines come prefixed with `Page N:`.
+- **Content search:** spawn rga instead of reimplementing extraction, so we get every rga adapter plus rga's extraction cache for free. The search runs `rga --count-matches --null` (file and hit count only: `--json` would also print every matching line, gigabytes for a common letter over a big folder); the preview runs `rga --json -n` on the selected file alone for the lines and match offsets. PDF lines come prefixed with `Page N:`.
 - **Name search:** `rg --files` (same file set as rga: respects .gitignore, skips hidden), filtered in-process by the `regex` crate on the basename, matching like rga (case ignored unless `-s`, whole words with `-w`).
 - **rga is run, not bundled:** it shells out to pdftotext, pandoc etc. anyway, has no stable library API, and is AGPL. grepvine checks PATH for `rga`/`rg` at startup instead.
 - **Process handling:** debounce typing (100 ms), tag results with a search generation, and kill the previous search's whole process group (rga spawns rg, which spawns rga-preproc).
@@ -45,6 +45,7 @@ Manually integrating rga with fzf is clunky. `ff.sh` holds the Bash function thi
 12. ✅ Focused fields say how to leave them (`^g back to query · esc clear`, shorter when narrow); ⌥↑/↓ and the wheel scroll the list without moving the selection unless it would leave the view.
 13. ✅ `terminal` theme (the terminal's 16 colors, for light backgrounds and custom schemes); everything changed in the TUI is remembered (mode, toggles, panel width, besides theme and sort), command-line options only for one run; tests no longer write the user's config.
 14. ✅ The preview's top border counts hits (`12 hits · 3/9`, or `first 300 lines` at the cap), whatever the sort; field hints sit right after the field's text instead of at the far right.
+15. ✅ Preview lines over 4 KB are cut around their first hit (a minified file's 5 MB line took 100 ms per frame, now 0.3 ms); mouse movement no longer redraws.
 
 ## Name
 

@@ -62,7 +62,7 @@ Options can also be written as `--sort=size`, and short ones combined: `-nr`.
 
 When nothing is found, the list suggests what to try: ignoring case or matching parts of words (if those are on), another mode, including ignored and hidden files, or changing the file patterns.
 
-The preview shows up to 300 matching lines with 3 lines of context around each; Shift-↓ and Shift-↑ jump to the next and previous match. Its top border shows how many hits the file has and which matching line you're at, e.g. `12 hits · 3/9` (lines, so it can be fewer than the hits), or `first 300 lines` when the preview stops short. For a file that only matched by name, it shows the start of the file. The bar at the bottom shows the file type, size, number of lines (text) or pages (PDF), and the path.
+The preview shows up to 300 matching lines with 3 lines of context around each; Shift-↓ and Shift-↑ jump to the next and previous match. Its top border shows how many hits the file has and which matching line you're at, e.g. `12 hits · 3/9` (lines, so it can be fewer than the hits), or `first 300 lines` when the preview stops short. Very long lines (minified code, for example) are cut to 4 KB around their first match. For a file that only matched by name, it shows the start of the file. The bar at the bottom shows the file type, size, number of lines (text) or pages (PDF), and the path.
 
 If rga can't read some files, for example because `pdftotext` isn't installed or a PDF is broken, the bar at the bottom says so after the search. Ctrl-X (or a click on that message) lists every such file with the reason, e.g. pdftotext's "Couldn't read xref table"; Esc closes the list. The preview of such a file says why too.
 
