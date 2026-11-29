@@ -6,6 +6,7 @@
 
 - `src/main.rs`: the whole app (Ratatui + crossterm). Keep it one file until it clearly hurts.
 - `plans/`: roadmap and the old `ff` shell function.
+- `README.md`: user-facing docs (install, flags, keys, settings), `docs/screenshot.png`. Update it with every user-visible change.
 
 ## How it works
 
