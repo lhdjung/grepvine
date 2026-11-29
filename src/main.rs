@@ -32,6 +32,9 @@ const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
 const PREVIEW_SETTLE: Duration = Duration::from_millis(300);
 /// How long notes like "opened x" stay in the footer (errors stay until the next search).
 const MESSAGE_TIME: Duration = Duration::from_secs(3);
+/// Rows left above a hit line after jumping to it (Shift-↓/↑), like rga's `-C 3` context.
+const HIT_MARGIN: usize = 3;
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Max matching lines rga returns for one preview.
 const PREVIEW_MAX_MATCHES: &str = "300";
 /// Max files listed in a directory's preview.
@@ -44,11 +47,13 @@ usage: grepvine [-c|--contents] [-n|--names] [-b|--both] [--] [query...]
   -n, --names     search file names
   -b, --both      search both, same as -c -n (name search also finds directories)
   -a, --all       include ignored and hidden files (.git stays out)
+  -F, --fixed-strings  match the query as plain text, not as a regex
   --sort KEY      hits (default), name, path, type, modified or size
   -r, --reverse   reverse the sort order
   --theme NAME    grape (default), lagoon, vintage or brass (also $GREPVINE_THEME)
 A query ending in / finds directories only by name, e.g. plan/ (/ alone: all of them).
-In the TUI, Tab / Shift-Tab (or a click) switch modes, Ctrl-O toggles --all,
+In the TUI, Tab / Shift-Tab (or a click) switch modes, Ctrl-O toggles --all, Ctrl-L toggles -F,
+Ctrl-F filters the results, Shift-Up/Down jump between hits in the preview,
 Ctrl-S cycles the sort order, Ctrl-R reverses it, and Ctrl-T cycles themes.
 Sort order and theme are remembered in ~/.config/grepvine/.";
 
@@ -263,15 +268,21 @@ impl Drop for Group {
 }
 
 struct App {
-    query: String,
-    /// Byte offset of the cursor in `query`.
-    cursor: usize,
+    query: Input,
+    /// Fuzzy filter over the result paths (Ctrl-F); `filtering` while it has the focus.
+    filter: Input,
+    filtering: bool,
+    /// Match the query as plain text, not as a regex (-F / Ctrl-L).
+    fixed: bool,
     /// The query the current results belong to.
     searched: String,
     mode: Mode,
     files: Vec<FileHit>,
     /// path -> index into `files`, to merge name and content hits.
     index: HashMap<String, usize>,
+    /// The rows of the list: indices into `files` that pass the filter, in list order.
+    /// `list`'s selection and offset count rows of `view`.
+    view: Vec<usize>,
     list: ListState,
     /// The user moved the selection; keep it on that file while results stream in and get re-sorted.
     touched: bool,
@@ -318,6 +329,9 @@ struct App {
     preview_area: Rect,
     pills: Vec<(Rect, Mode)>,
     sort_rect: Rect,
+    fixed_rect: Rect,
+    /// For double-clicks: when and which file was clicked last (not the row: rows move on re-sort).
+    last_click: Option<(Instant, String)>,
     tx: Sender<(u64, Msg)>,
     rx: Receiver<(u64, Msg)>,
 }
@@ -326,12 +340,15 @@ impl App {
     fn new(query: String, mode: Mode) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
-            cursor: query.len(),
-            query,
+            query: Input::new(query),
+            filter: Input::default(),
+            filtering: false,
+            fixed: false,
             searched: String::new(),
             mode,
             files: Vec::new(),
             index: HashMap::new(),
+            view: Vec::new(),
             list: ListState::default(),
             touched: false,
             unsorted: false,
@@ -368,6 +385,8 @@ impl App {
             preview_area: Rect::default(),
             pills: Vec::new(),
             sort_rect: Rect::default(),
+            fixed_rect: Rect::default(),
+            last_click: None,
             tx,
             rx,
         }
@@ -379,7 +398,7 @@ impl App {
     }
 
     fn selected(&self) -> Option<&FileHit> {
-        self.list.selected().and_then(|i| self.files.get(i))
+        self.list.selected().and_then(|i| self.view.get(i)).and_then(|&j| self.files.get(j))
     }
 
     /// A note in the footer that goes away after MESSAGE_TIME.
@@ -406,23 +425,26 @@ impl App {
         self.search_due = None; // e.g. Tab right after typing: this search covers the typing
         self.search_id = self.new_id();
         self.pending = 0;
-        self.searched = self.query.clone();
+        self.searched = self.query.text.clone();
         self.files.clear();
         self.index.clear();
+        self.view.clear();
         self.list.select(None);
         self.touched = false;
         self.message = None;
         self.search_error = None;
         self.preview_path = None;
         self.start_preview(); // clears it, as nothing is selected
-        if self.query.is_empty() {
+        let query = self.query.text.clone();
+        if query.is_empty() {
             return;
         }
         // A trailing / limits name search to folders (an escaped \/ is just a slash).
-        let folders = self.query.ends_with('/') && !self.query.ends_with("\\/");
-        let name_query = if folders { &self.query[..self.query.len() - 1] } else { &self.query };
-        // Validate the regex once for both modes; rga's own errors go to /dev/null.
-        let re = match name_regex(name_query) {
+        let folders = query.ends_with('/') && !query.ends_with("\\/");
+        let name_query = if folders { &query[..query.len() - 1] } else { &query };
+        let name_query = if self.fixed { regex::escape(name_query) } else { name_query.to_string() };
+        // Validate the regex once for both modes, so rga's errors are rarely about the query.
+        let re = match name_regex(&name_query) {
             Ok(re) => re,
             Err(e) => {
                 let msg = e.to_string();
@@ -433,7 +455,7 @@ impl App {
         let id = self.search_id;
         if self.mode.contents() {
             let mut cmd = self.command("rga");
-            cmd.args(["--json", "--", &self.query]);
+            cmd.args(["--json", "--", &query]);
             let job = self.spawn(id, cmd, parse_end);
             self.searches.extend(job);
         }
@@ -447,11 +469,14 @@ impl App {
         self.pending = self.searches.len();
     }
 
-    /// `rga` or `rg`, with `--all` applied.
+    /// `rga` or `rg`, with `--all` and (for rga) `--fixed-strings` applied.
     fn command(&self, program: &str) -> Command {
         let mut cmd = Command::new(program);
         if self.all {
             cmd.args(["--no-ignore", "--hidden", "--glob=!.git"]);
+        }
+        if self.fixed && program == "rga" {
+            cmd.arg("--fixed-strings");
         }
         cmd
     }
@@ -557,6 +582,9 @@ impl App {
         let mut cmd = Command::new("rga");
         cmd.args(["--json", "-n", "-m", PREVIEW_MAX_MATCHES]);
         if hits > 0 {
+            if self.fixed {
+                cmd.arg("--fixed-strings");
+            }
             cmd.args(["-C", "3", "--", &self.searched]); // hits with context
         } else {
             cmd.args(["-e", "^", "--"]); // name-only match: start of the (extracted) text
@@ -631,7 +659,11 @@ impl App {
                 f.name_match |= hit.name_match;
             }
             None => {
-                self.index.insert(hit.path.clone(), self.files.len());
+                let i = self.files.len();
+                if self.passes_filter(&hit) {
+                    self.view.push(i); // a new row at the end, until the next sort
+                }
+                self.index.insert(hit.path.clone(), i);
                 self.files.push(hit);
             }
         }
@@ -663,9 +695,21 @@ impl App {
         // ponytail: full re-sort + index rebuild (throttled while streaming, ~90 ms for 200k names);
         // merge sorted batches into the list if that ever matters.
         self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
-        let at = keep.and_then(|p| self.index.get(&p).copied()).unwrap_or(0);
-        self.list.select((!self.files.is_empty()).then_some(at));
+        self.rebuild_view(keep);
         (self.unsorted, self.sorted_at, self.sort_cost) = (false, Instant::now(), start.elapsed());
+    }
+
+    fn passes_filter(&self, f: &FileHit) -> bool {
+        self.filter.text.is_empty() || fuzzy_match(&self.filter.text, &f.path)
+    }
+
+    /// Rebuilds the list rows from `files` and the filter. The selection goes to `keep` if that
+    /// file is shown, else to the top.
+    fn rebuild_view(&mut self, keep: Option<String>) {
+        self.view = (0..self.files.len()).filter(|&i| self.passes_filter(&self.files[i])).collect();
+        let kept = keep.and_then(|p| self.index.get(&p).copied());
+        let at = kept.and_then(|j| self.view.iter().position(|&i| i == j)).unwrap_or(0);
+        self.list.select((!self.view.is_empty()).then_some(at));
     }
 
     fn toggle_all(&mut self) {
@@ -692,7 +736,7 @@ impl App {
 
     fn move_selection(&mut self, down: bool) {
         self.touched = true;
-        let Some(last) = self.files.len().checked_sub(1) else { return };
+        let Some(last) = self.view.len().checked_sub(1) else { return };
         let i = self.list.selected().unwrap_or(0);
         self.list.select(Some(if down { (i + 1).min(last) } else { i.saturating_sub(1) }));
     }
@@ -706,14 +750,15 @@ impl App {
     }
 
     fn set_mode(&mut self, mode: Mode) {
-        if self.pending == 0 && self.searched == self.query && !self.query.is_empty() {
+        if self.pending == 0 && self.searched == self.query.text && !self.query.text.is_empty() {
             let selected = self.touched.then(|| self.selected().map(|f| f.path.clone())).flatten();
             let files = std::mem::take(&mut self.files);
+            self.view.clear();
             self.cache[self.mode as usize] = Some(Cached { query: self.searched.clone(), files, selected });
         }
         self.mode = mode;
         match self.cache[mode as usize].take() {
-            Some(c) if c.query == self.query => self.restore(c),
+            Some(c) if c.query == self.query.text => self.restore(c),
             _ => self.start_search(),
         }
     }
@@ -726,9 +771,10 @@ impl App {
         self.search_error = None;
         self.searched = c.query;
         self.files = c.files;
+        self.view = (0..self.files.len()).collect(); // unfiltered for now, so `selected` finds it
         self.touched = c.selected.is_some();
         self.list.select(c.selected.and_then(|p| self.files.iter().position(|f| f.path == p)));
-        self.sort_files(); // the sort order may have changed meanwhile
+        self.sort_files(); // the sort order or the filter may have changed meanwhile
         self.preview_path = self.selected().map(|f| f.path.clone());
         self.start_preview();
     }
@@ -737,46 +783,69 @@ impl App {
         self.split = (self.split as i16 + delta).clamp(SPLIT.1 as i16, SPLIT.2 as i16) as u16;
     }
 
-    // Query editing. `cursor` always sits on a char boundary.
-    fn changed(&mut self) {
-        self.search_due = Some(Instant::now());
+    /// The text field that has the focus: the query, or the list filter (Ctrl-F).
+    fn input(&mut self) -> &mut Input {
+        if self.filtering { &mut self.filter } else { &mut self.query }
     }
-    fn insert(&mut self, c: char) {
-        self.query.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
-        self.changed();
-    }
-    fn backspace(&mut self) {
-        if let Some(c) = self.query[..self.cursor].chars().next_back() {
-            self.cursor -= c.len_utf8();
-            self.query.remove(self.cursor);
-            self.changed();
-        }
-    }
-    fn delete(&mut self) {
-        if self.cursor < self.query.len() {
-            self.query.remove(self.cursor);
-            self.changed();
-        }
-    }
-    fn delete_range(&mut self, from: usize, to: usize) {
-        if from < to {
-            self.query.replace_range(from..to, "");
-            self.cursor = from;
-            self.changed();
-        }
-    }
-    /// Pasted text goes into the query (with bracketed paste, a newline in it isn't Enter).
-    fn paste(&mut self, text: &str) {
-        for c in text.trim_matches(['\r', '\n']).chars() {
-            self.insert(if c.is_control() { ' ' } else { c });
-        }
-    }
-    fn move_cursor(&mut self, right: bool) {
-        if right {
-            self.cursor += self.query[self.cursor..].chars().next().map_or(0, char::len_utf8);
+
+    /// After the focused field's text changed: search again (debounced), or re-filter the list.
+    fn edited(&mut self) {
+        if self.filtering {
+            let keep = self.touched.then(|| self.selected().map(|f| f.path.clone())).flatten();
+            self.rebuild_view(keep);
         } else {
-            self.cursor -= self.query[..self.cursor].chars().next_back().map_or(0, char::len_utf8);
+            self.search_due = Some(Instant::now());
+        }
+    }
+
+    /// Pasted text goes into the focused field (with bracketed paste, a newline in it isn't Enter).
+    fn paste(&mut self, text: &str) {
+        let input = self.input();
+        for c in text.trim_matches(['\r', '\n']).chars() {
+            input.insert(if c.is_control() { ' ' } else { c });
+        }
+        self.edited();
+    }
+
+    /// Ctrl-F: focus the list filter, or go back to the query (the filter stays applied).
+    fn toggle_filter(&mut self) {
+        self.filtering = !self.filtering;
+    }
+
+    /// Esc in the filter: clear it and go back to the query.
+    fn clear_filter(&mut self) {
+        self.filter = Input::default();
+        self.edited();
+        self.filtering = false;
+    }
+
+    /// Ctrl-L: match the query as plain text (rg's -F) or as a regex.
+    fn toggle_fixed(&mut self) {
+        self.fixed = !self.fixed;
+        self.cache = Default::default(); // cached results were found the other way
+        self.start_search();
+        let how = if self.fixed { "as plain text" } else { "as a regex" };
+        self.notify(format!("matching the query {how} · ctrl-l"));
+    }
+
+    /// Shift-↓/↑: scrolls the preview to the next or previous hit line, a few rows below the top.
+    fn jump_to_hit(&mut self, down: bool) {
+        let width = self.preview_area.width.saturating_sub(2); // inside the borders
+        let (mut row, mut targets) = (0usize, Vec::new());
+        for (line, hit) in self.preview_lines() {
+            if hit {
+                targets.push(row.saturating_sub(HIT_MARGIN));
+            }
+            row += Paragraph::new(line).wrap(Wrap { trim: false }).line_count(width);
+        }
+        let now = self.preview_scroll as usize;
+        let target = if down {
+            targets.into_iter().find(|&t| t > now)
+        } else {
+            targets.into_iter().rev().find(|&t| t < now)
+        };
+        if let Some(t) = target {
+            self.preview_scroll = t.try_into().unwrap_or(u16::MAX); // draw_preview stops it at the end
         }
     }
 
@@ -805,18 +874,13 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        // Cmd arrives only from terminals speaking the kitty keyboard protocol; most macOS
-        // terminals instead send the shell keys below (Ghostty: ⌘⌫ → Ctrl-U, ⌥← → Esc b).
-        let cmd = key.modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::META);
-        // Word-wise: Option on macOS, Ctrl on Linux; either works everywhere.
-        let word = alt || ctrl;
-        let (q, at) = (&self.query, self.cursor);
-        let (word_start, word_end) = (word_left(q, at), word_right(q, at));
         match key.code {
+            KeyCode::Esc if self.filtering => self.clear_filter(),
             KeyCode::Esc => return true,
             KeyCode::Char('c') if ctrl => return true,
             KeyCode::Enter => self.open_selected(),
+            KeyCode::Down if shift => self.jump_to_hit(true),
+            KeyCode::Up if shift => self.jump_to_hit(false),
             KeyCode::Down => self.move_selection(true),
             KeyCode::Char('n') if ctrl => self.move_selection(true),
             KeyCode::Up => self.move_selection(false),
@@ -831,6 +895,8 @@ impl App {
             }
             KeyCode::Char('s') if ctrl => self.cycle_sort(),
             KeyCode::Char('o') if ctrl => self.toggle_all(),
+            KeyCode::Char('l') if ctrl => self.toggle_fixed(),
+            KeyCode::Char('f') if ctrl => self.toggle_filter(),
             KeyCode::Char('r') if ctrl => {
                 self.reverse = !self.reverse;
                 self.resort();
@@ -839,33 +905,11 @@ impl App {
             KeyCode::BackTab => self.set_mode(self.mode.cycle(MODES.len() - 1)),
             KeyCode::Left if shift => self.resize(-5),
             KeyCode::Right if shift => self.resize(5),
-            KeyCode::Left if cmd => self.cursor = 0,
-            KeyCode::Right if cmd => self.cursor = self.query.len(),
-            KeyCode::Backspace if cmd => self.delete_range(0, at),
-            KeyCode::Delete if cmd => self.delete_range(at, self.query.len()),
-            KeyCode::Left if word => self.cursor = word_start,
-            KeyCode::Right if word => self.cursor = word_end,
-            KeyCode::Backspace if word => self.delete_range(word_start, at),
-            KeyCode::Delete if word => self.delete_range(at, word_end),
-            // Shell (readline) keys.
-            KeyCode::Char('b') if alt => self.cursor = word_start,
-            KeyCode::Char('f') if alt => self.cursor = word_end,
-            KeyCode::Char('d') if alt => self.delete_range(at, word_end),
-            // Ctrl-H is what Linux terminals send for Ctrl+Backspace.
-            KeyCode::Char('w' | 'h') if ctrl => self.delete_range(word_start, at),
-            KeyCode::Char('u') if ctrl => self.delete_range(0, at),
-            KeyCode::Char('k') if ctrl => self.delete_range(at, self.query.len()),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::Char('a') if ctrl => self.cursor = 0,
-            KeyCode::End => self.cursor = self.query.len(),
-            KeyCode::Char('e') if ctrl => self.cursor = self.query.len(),
-            KeyCode::Left => self.move_cursor(false),
-            KeyCode::Right => self.move_cursor(true),
-            KeyCode::Backspace => self.backspace(),
-            KeyCode::Delete => self.delete(),
-            // Neither modifier, or both (AltGr, e.g. for @ on German keyboards).
-            KeyCode::Char(c) if ctrl == alt => self.insert(c),
-            _ => {}
+            _ => {
+                if self.input().edit(key) {
+                    self.edited();
+                }
+            }
         }
         false
     }
@@ -882,15 +926,23 @@ impl App {
                     self.cycle_sort();
                 } else if self.all_rect.contains(pos) {
                     self.toggle_all();
+                } else if self.fixed_rect.contains(pos) {
+                    self.toggle_fixed();
                 } else if let Some(&(_, mode)) = self.pills.iter().find(|(r, _)| r.contains(pos)) {
                     if mode != self.mode {
                         self.set_mode(mode);
                     }
                 } else if self.list_inner.contains(pos) {
                     let i = self.list.offset() + (m.row - self.list_inner.y) as usize;
-                    if i < self.files.len() {
+                    if i < self.view.len() {
                         self.list.select(Some(i));
                         self.touched = true;
+                        let path = self.selected().map(|f| f.path.clone()).unwrap_or_default();
+                        let double = self.last_click.as_ref().is_some_and(|(t, p)| *p == path && t.elapsed() < DOUBLE_CLICK);
+                        self.last_click = if double { None } else { Some((Instant::now(), path)) };
+                        if double {
+                            self.open_selected();
+                        }
                     }
                 }
             }
@@ -949,6 +1001,10 @@ impl App {
             menu.extend([pill, Span::raw(" ")]);
         }
         menu.extend([" ⇆ ".fg(t.muted), "tab".fg(t.accent).bold(), "   ".into()]);
+        // Regex toggle, lit while the query is a regex (the default), as in editors' search boxes.
+        let regex = if self.fixed { " .* ".fg(t.secondary) } else { " .* ".fg(INK).bg(t.accent).bold() };
+        let (fixed_x, fixed_w) = at(&menu, &regex);
+        menu.extend([regex, " ".into(), "^l".fg(t.accent).bold(), "   ".into()]);
         let all = if self.all { " ✓ all files ".fg(INK).bg(t.accent).bold() } else { " ○ all files ".fg(t.secondary) };
         let (all_x, all_w) = at(&menu, &all);
         menu.extend([all, " ".into(), "^o".fg(t.accent).bold()]);
@@ -964,22 +1020,26 @@ impl App {
             .map(|((x, w), m)| (Rect::new(menu_area.x + 2 + x, menu_area.y, w, 1), m))
             .collect();
         self.all_rect = Rect::new(menu_area.x + 2 + all_x, menu_area.y, all_w, 1);
+        self.fixed_rect = Rect::new(menu_area.x + 2 + fixed_x, menu_area.y, fixed_w, 1);
         frame.render_widget(menu.right_aligned(), menu_area);
 
         frame.render_widget("❯ ".fg(t.accent).bold(), prompt_area);
-        if self.query.is_empty() {
+        if self.query.text.is_empty() {
             frame.render_widget("type to search…".fg(t.muted).italic(), query_area);
         }
-        let col = self.query[..self.cursor].width() as u16;
+        let col = self.query.text[..self.query.cursor].width() as u16;
         let scroll = col.saturating_sub(query_area.width.saturating_sub(1));
-        frame.render_widget(Paragraph::new(self.query.as_str()).scroll((0, scroll)), query_area);
-        frame.set_cursor_position((query_area.x + col - scroll, query_area.y));
+        frame.render_widget(Paragraph::new(self.query.text.as_str()).scroll((0, scroll)), query_area);
+        if !self.filtering {
+            frame.set_cursor_position((query_area.x + col - scroll, query_area.y));
+        }
     }
 
     fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
-        let n = self.files.len();
-        let mut title = vec![pill(&format!("{n} result{}", if n == 1 { "" } else { "s" }), t.title_fg, t.title)];
+        let (n, shown) = (self.files.len(), self.view.len());
+        let count = if self.filter.text.is_empty() { String::new() } else { format!("{shown} of ") };
+        let mut title = vec![pill(&format!("{count}{n} result{}", if n == 1 { "" } else { "s" }), t.title_fg, t.title)];
         if self.pending > 0 {
             title.push(" searching…".fg(t.accent).italic());
         }
@@ -994,12 +1054,20 @@ impl App {
         ]);
         let w = sort.width() as u16;
         self.sort_rect = Rect::new(area.right().saturating_sub(w + 1), area.y, w, 1);
+        // The filter field sits in the bottom border; its text is drawn last (see the end).
+        let field = self.filtering || !self.filter.text.is_empty();
+        let filter = if field {
+            Line::from(vec![" filter ".fg(t.muted), "❯ ".fg(t.accent).bold()])
+        } else {
+            Line::from(vec![" ^f ".fg(t.accent), "filter ".fg(t.muted)])
+        };
         let block = panel(if self.dragging { t.accent } else { t.border })
             .title(Line::from(title))
-            .title(sort.right_aligned());
+            .title(sort.right_aligned())
+            .title_bottom(filter);
         self.list_inner = block.inner(area);
 
-        if self.query.is_empty() {
+        if self.query.text.is_empty() {
             let hint = vec![
                 Line::raw(""),
                 Line::from(vec![" Start typing to search".fg(t.secondary)]),
@@ -1009,14 +1077,42 @@ impl App {
                 Line::from(vec![" by name, e.g. ".fg(t.muted), "plan/".fg(t.accent).bold()]),
             ];
             frame.render_widget(Paragraph::new(hint).block(block), area);
-            return;
+        } else {
+            self.draw_rows(frame, block, area);
         }
+        if field {
+            // Past "╰ filter ❯ ", up to one cell of border before the corner; scrolls like the query.
+            let x = area.x + 11;
+            let room = area.right().saturating_sub(x + 2);
+            let text = self.filter.text.as_str();
+            let col = text[..self.filter.cursor].width() as u16;
+            let scroll = col.saturating_sub(room.saturating_sub(1));
+            let w = (text.width() as u16 + 1 - scroll).min(room); // + a space before the border goes on
+            let y = area.bottom().saturating_sub(1);
+            frame.render_widget(Paragraph::new(format!("{text} ")).scroll((0, scroll)), Rect::new(x, y, w, 1));
+            if self.filtering {
+                frame.set_cursor_position((x + col - scroll, y));
+            }
+        }
+    }
 
-        let show_hits = self.mode.contents();
+    /// The result rows of the list, inside `block`.
+    fn draw_rows(&mut self, frame: &mut Frame, block: Block, area: Rect) {
+        let t = THEMES[self.theme];
+        let shown = self.view.len();
+
+        // Sorting by size or date shows them in a column, instead of the hit counts.
+        let extra_w = match self.sort {
+            Sort::Size => 9,      // "1023.9 KB"
+            Sort::Modified => 12, // "Nov 29 14:05"
+            _ => 0,
+        };
+        let show_hits = self.mode.contents() && extra_w == 0;
         // Hit count column: at least 4 wide, wider if a count needs it (keeps the rows aligned).
         let hits_w = if show_hits { self.files.iter().map(|f| f.hits).max().unwrap_or(0).to_string().len().max(4) } else { 0 };
-        // Room for the path: minus selection marker, badge and hit count.
-        let room = (self.list_inner.width as usize).saturating_sub(2 + 6 + if show_hits { hits_w + 1 } else { 0 });
+        // Room for the path: minus selection marker, badge, size/date and hit count.
+        let room = (self.list_inner.width as usize)
+            .saturating_sub(2 + 6 + if extra_w > 0 { extra_w + 1 } else { 0 } + if show_hits { hits_w + 1 } else { 0 });
         let selected = self.list.selected();
         // Build only the visible rows (a full list of 100k+ items per frame is slow), scrolling
         // like List would: just enough to keep the selection in view.
@@ -1025,11 +1121,19 @@ impl App {
         if let Some(sel) = selected {
             offset = offset.min(sel).max((sel + 1).saturating_sub(height));
         }
-        let offset = offset.min(n.saturating_sub(height));
-        let end = (offset + height).min(n);
-        let items = self.files[offset..end].iter().zip(offset..).map(|(f, i)| {
+        let offset = offset.min(shown.saturating_sub(height));
+        let end = (offset + height).min(shown);
+        let items = self.view[offset..end].iter().map(|&j| &self.files[j]).zip(offset..).map(|(f, i)| {
             let (dir, base) = f.path.split_at(f.path.len() - basename(&f.path).len());
             let mut spans = vec![badge(f), Span::raw(" ")];
+            match self.sort {
+                Sort::Size => {
+                    let size = if f.dir { String::new() } else { human_size(f.size) };
+                    spans.push(format!("{size:>extra_w$} ").fg(t.secondary));
+                }
+                Sort::Modified => spans.push(format!("{:>extra_w$} ", short_date(f.modified)).fg(t.secondary)),
+                _ => {}
+            }
             if show_hits {
                 let hits = if f.hits > 0 { f.hits.to_string() } else { String::new() };
                 spans.push(format!("{hits:>hits_w$} ").fg(t.count));
@@ -1053,7 +1157,8 @@ impl App {
 
     }
 
-    fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
+    /// The preview as display lines, each with whether it's a hit line (for Shift-↓/↑).
+    fn preview_lines(&self) -> Vec<(Line<'_>, bool)> {
         let t = THEMES[self.theme];
         let mut lines = Vec::with_capacity(self.preview.len());
         let mut last = None;
@@ -1061,7 +1166,7 @@ impl App {
             if let (Some(prev), Some(n)) = (last, l.number)
                 && n > prev + 1
             {
-                lines.push(Line::from("   ┈┈┈".fg(t.border)));
+                lines.push((Line::from("   ┈┈┈".fg(t.border)), false));
             }
             last = l.number;
             let num = format!("{:>5}  ", l.number.map_or(String::new(), |n| n.to_string()));
@@ -1075,8 +1180,14 @@ impl App {
                 }
             }
             spans.push(Span::raw(l.text.get(pos..).unwrap_or("")));
-            lines.push(Line::from(spans));
+            lines.push((Line::from(spans), !l.hits.is_empty()));
         }
+        lines
+    }
+
+    fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
+        let t = THEMES[self.theme];
+        let mut lines: Vec<Line> = self.preview_lines().into_iter().map(|(line, _)| line).collect();
         if lines.is_empty() && !self.preview_loading && self.selected().is_some() {
             lines.push(match &self.preview_error {
                 Some(e) => Line::from(e.as_str().fg(RED)),
@@ -1089,13 +1200,15 @@ impl App {
             block = block.title(Line::from("loading… ".fg(t.accent).italic()).right_aligned());
         }
         let preview = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block);
-        if self.preview_scroll > 0 {
+        let mut scroll = self.preview_scroll;
+        if scroll > 0 {
             // Not past the end (line_count includes the borders but wants the inner width).
             let rows = preview.line_count(area.width.saturating_sub(2));
             let max = rows.saturating_sub(area.height as usize);
-            self.preview_scroll = self.preview_scroll.min(max.try_into().unwrap_or(u16::MAX));
+            scroll = scroll.min(max.try_into().unwrap_or(u16::MAX));
         }
-        frame.render_widget(preview.scroll((self.preview_scroll, 0)), area);
+        frame.render_widget(preview.scroll((scroll, 0)), area);
+        self.preview_scroll = scroll;
     }
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
@@ -1104,7 +1217,7 @@ impl App {
         let right = match &self.message {
             Some((text, color, _)) => Line::from(pill(text, INK, *color)),
             None => {
-                let keys = [("⏎", "open"), ("⇧←→", "resize"), ("pgup/dn", "scroll"), ("^t", "theme"), ("esc", "quit")];
+                let keys = [("⏎", "open"), ("⇧↑↓", "next hit"), ("⇧←→", "resize"), ("pgup/dn", "scroll"), ("^t", "theme"), ("esc", "quit")];
                 let mut spans = Vec::new();
                 for (i, (key, what)) in keys.into_iter().enumerate() {
                     if i > 0 {
@@ -1139,6 +1252,84 @@ impl App {
             info.push(format!("  {}", f.path).fg(t.muted));
         }
         frame.render_widget(Line::from(info), info_area);
+    }
+}
+
+/// A one-line text field (the query, the list filter). `cursor` is a byte offset that always
+/// sits on a char boundary.
+#[derive(Default)]
+struct Input {
+    text: String,
+    cursor: usize,
+}
+
+impl Input {
+    fn new(text: String) -> Self {
+        Input { cursor: text.len(), text }
+    }
+
+    fn insert(&mut self, c: char) {
+        self.text.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    fn delete_range(&mut self, from: usize, to: usize) {
+        if from < to {
+            self.text.replace_range(from..to, "");
+            self.cursor = from;
+        }
+    }
+
+    fn prev_char(&self) -> usize {
+        self.text[..self.cursor].chars().next_back().map_or(0, char::len_utf8)
+    }
+
+    fn next_char(&self) -> usize {
+        self.text[self.cursor..].chars().next().map_or(0, char::len_utf8)
+    }
+
+    /// Handles an editing key. True if the text changed. Every edit inserts or deletes, so a
+    /// change shows in the length.
+    fn edit(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Cmd arrives only from terminals speaking the kitty keyboard protocol; most macOS
+        // terminals instead send the shell keys below (Ghostty: ⌘⌫ → Ctrl-U, ⌥← → Esc b).
+        let cmd = key.modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::META);
+        // Word-wise: Option on macOS, Ctrl on Linux; either works everywhere.
+        let word = alt || ctrl;
+        let (at, len) = (self.cursor, self.text.len());
+        let (word_start, word_end) = (word_left(&self.text, at), word_right(&self.text, at));
+        match key.code {
+            KeyCode::Left if cmd => self.cursor = 0,
+            KeyCode::Right if cmd => self.cursor = len,
+            KeyCode::Backspace if cmd => self.delete_range(0, at),
+            KeyCode::Delete if cmd => self.delete_range(at, len),
+            KeyCode::Left if word => self.cursor = word_start,
+            KeyCode::Right if word => self.cursor = word_end,
+            KeyCode::Backspace if word => self.delete_range(word_start, at),
+            KeyCode::Delete if word => self.delete_range(at, word_end),
+            // Shell (readline) keys.
+            KeyCode::Char('b') if alt => self.cursor = word_start,
+            KeyCode::Char('f') if alt => self.cursor = word_end,
+            KeyCode::Char('d') if alt => self.delete_range(at, word_end),
+            // Ctrl-H is what Linux terminals send for Ctrl+Backspace.
+            KeyCode::Char('w' | 'h') if ctrl => self.delete_range(word_start, at),
+            KeyCode::Char('u') if ctrl => self.delete_range(0, at),
+            KeyCode::Char('k') if ctrl => self.delete_range(at, len),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::End => self.cursor = len,
+            KeyCode::Char('e') if ctrl => self.cursor = len,
+            KeyCode::Left => self.cursor -= self.prev_char(),
+            KeyCode::Right => self.cursor += self.next_char(),
+            KeyCode::Backspace => self.delete_range(at - self.prev_char(), at),
+            KeyCode::Delete => self.delete_range(at, at + self.next_char()),
+            // Neither modifier, or both (AltGr, e.g. for @ on German keyboards).
+            KeyCode::Char(c) if ctrl == alt => self.insert(c),
+            _ => {}
+        }
+        self.text.len() != len
     }
 }
 
@@ -1179,6 +1370,39 @@ fn panel<'a>(border: Color) -> Block<'a> {
 
 fn pill(text: &str, fg: Color, bg: Color) -> Span<'static> {
     format!(" {text} ").fg(fg).bg(bg).bold()
+}
+
+/// fzf-style filter: each space-separated term of `filter` appears in `path` in order, not
+/// necessarily together ("rdmp" finds ROADMAP.md). Smart case, like the query.
+fn fuzzy_match(filter: &str, path: &str) -> bool {
+    let fold = !filter.chars().any(char::is_uppercase);
+    // ASCII fast path: Unicode lowercasing made this 4x slower (55 ms per keystroke at 200k).
+    let norm = |c: char| match c {
+        _ if !fold => c,
+        _ if c.is_ascii() => c.to_ascii_lowercase(),
+        _ => c.to_lowercase().next().unwrap_or(c),
+    };
+    filter.split_whitespace().all(|term| {
+        let mut rest = path.chars().map(norm);
+        term.chars().map(norm).all(|c| rest.any(|p| p == c))
+    })
+}
+
+/// Local time like `ls -l`: "Nov 29 14:05" within the last half year, else "Nov 29  2024".
+fn short_date(t: SystemTime) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return String::new();
+    }
+    let month = MONTHS[tm.tm_mon.clamp(0, 11) as usize];
+    let recent = SystemTime::now().duration_since(t).is_ok_and(|age| age.as_secs() < 182 * 86400);
+    if recent {
+        format!("{month} {:>2} {:02}:{:02}", tm.tm_mday, tm.tm_hour, tm.tm_min)
+    } else {
+        format!("{month} {:>2}  {}", tm.tm_mday, tm.tm_year + 1900)
+    }
 }
 
 /// Shortens `dir` from the left ("…/deep/sub/") so that `dir` + `base` fit into `width`
@@ -1397,16 +1621,26 @@ fn length(path: &str, size: u64) -> Option<String> {
         let pages = stdout.lines().find_map(|l| l.strip_prefix("Pages:"))?.trim();
         return Some(format!("{pages} page{}", if pages == "1" { "" } else { "s" }));
     }
-    // ponytail: reads the whole file; skips files over 64 MB to stay snappy.
+    // Reads in chunks, so memory stays flat; skips files over 64 MB to stay snappy.
     if size > 64 << 20 {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
-    if bytes[..bytes.len().min(8192)].contains(&0) {
-        return None; // binary (also zip-based office docs)
+    let mut file = BufReader::with_capacity(64 << 10, fs::File::open(path).ok()?);
+    let (mut lines, mut last, mut first) = (0, b'\n', true);
+    loop {
+        let chunk = file.fill_buf().ok()?;
+        if chunk.is_empty() {
+            break;
+        }
+        if first && chunk[..chunk.len().min(8192)].contains(&0) {
+            return None; // binary (also zip-based office docs)
+        }
+        lines += chunk.iter().filter(|&&b| b == b'\n').count();
+        (last, first) = (chunk[chunk.len() - 1], false);
+        let n = chunk.len();
+        file.consume(n);
     }
-    let lines = bytes.iter().filter(|&&b| b == b'\n').count()
-        + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+    lines += usize::from(last != b'\n'); // a last line without a newline
     Some(format!("{lines} line{}", if lines == 1 { "" } else { "s" }))
 }
 
@@ -1489,6 +1723,7 @@ struct Args {
     sort: Sort,
     reverse: bool,
     all: bool,
+    fixed: bool,
 }
 
 fn parse_args() -> Args {
@@ -1497,7 +1732,7 @@ fn parse_args() -> Args {
     // --sort replaces the remembered order (including its direction); -r reverses either.
     let (mut sort, mut reverse) = load_config("sort").as_deref().and_then(parse_sort).unwrap_or((Sort::Hits, false));
     let mut cli_reverse = false;
-    let mut all = false;
+    let (mut all, mut fixed) = (false, false);
     let mut words = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1516,6 +1751,7 @@ fn parse_args() -> Args {
             }
             "-r" | "--reverse" => cli_reverse = true,
             "-a" | "--all" => all = true,
+            "-F" | "--fixed-strings" => fixed = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -1543,7 +1779,7 @@ fn parse_args() -> Args {
         (false, true) => Mode::Names,
         _ => Mode::Contents,
     };
-    Args { mode, query: words.join(" "), theme, sort, reverse: reverse || cli_reverse, all }
+    Args { mode, query: words.join(" "), theme, sort, reverse: reverse || cli_reverse, all, fixed }
 }
 
 /// Set by SIGTERM or SIGINT: quit through the normal path, which restores the terminal.
@@ -1628,7 +1864,7 @@ fn main() -> io::Result<()> {
         std::process::exit(1);
     }
     let mut app = App::new(args.query, args.mode);
-    (app.theme, app.sort, app.reverse, app.all) = (args.theme, args.sort, args.reverse, args.all);
+    (app.theme, app.sort, app.reverse, app.all, app.fixed) = (args.theme, args.sort, args.reverse, args.all, args.fixed);
     handle_quit_signals();
     app.start_search();
     let mut terminal = ratatui::init();
@@ -1709,15 +1945,17 @@ mod tests {
 
     #[test]
     fn cursor_editing_handles_multibyte_chars() {
-        let mut app = App::new("aü".into(), Mode::Contents);
-        app.move_cursor(false);
-        app.insert('x');
-        assert_eq!((app.query.as_str(), app.cursor), ("axü", 2));
-        app.move_cursor(true);
-        app.backspace();
-        app.move_cursor(false);
-        app.delete();
-        assert_eq!((app.query.as_str(), app.cursor), ("a", 1));
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut input = Input::new("aü".into());
+        assert!(!input.edit(key(KeyCode::Left)));
+        assert!(input.edit(key(KeyCode::Char('x'))));
+        assert_eq!((input.text.as_str(), input.cursor), ("axü", 2));
+        input.edit(key(KeyCode::Right));
+        input.edit(key(KeyCode::Backspace));
+        input.edit(key(KeyCode::Left));
+        input.edit(key(KeyCode::Delete));
+        assert_eq!((input.text.as_str(), input.cursor), ("a", 1));
+        assert!(!input.edit(key(KeyCode::Delete))); // nothing right of the cursor
     }
 
     fn hit(path: &str, hits: u64, size: u64) -> FileHit {
@@ -1783,8 +2021,9 @@ mod tests {
 
     #[test]
     fn switching_modes_back_restores_finished_results() {
+        let _serial = serial(); // the name searches it starts run `rg --files`
         let mut app = App::new("zzqq-no-such-name".into(), Mode::Contents);
-        app.searched = app.query.clone();
+        app.searched = app.query.text.clone();
         for h in [hit("a.txt", 2, 1), hit("b.txt", 1, 1)] {
             app.add(h);
         }
@@ -1795,7 +2034,8 @@ mod tests {
         app.set_mode(Mode::Contents);
         assert_eq!(app.files.len(), 2);
         assert_eq!(app.selected().unwrap().path, "b.txt");
-        app.insert('x'); // typing, then Tab within the debounce: one search, not two
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)); // typing, then Tab
+        assert!(app.search_due.is_some()); // within the debounce: one search, not two
         app.set_mode(Mode::Names);
         assert!(app.search_due.is_none());
     }
@@ -1895,11 +2135,132 @@ mod tests {
             let buf = terminal.backend().buffer();
             let text = |r: Rect| (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect::<String>();
             assert_eq!(text(app.all_rect), if all { " ✓ all files " } else { " ○ all files " });
+            assert_eq!(text(app.fixed_rect), " .* ");
             for &(r, m) in &app.pills {
                 assert_eq!(text(r), format!(" {} ", m.label()));
             }
             assert!(text(app.sort_rect).contains("hits"));
         }
+    }
+
+    #[test]
+    fn long_filters_scroll_to_the_cursor() {
+        let mut app = App::new("q".into(), Mode::Contents);
+        app.add(hit("a.txt", 1, 1));
+        app.sort_files();
+        (app.filtering, app.filter) = (true, Input::new("abcdefghijklmnopqrstuvwxyz".into()));
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 6)).unwrap();
+        terminal.draw(|f| app.draw_list(f, Rect::new(0, 0, 30, 6))).unwrap();
+        let buf = terminal.backend().buffer();
+        let bottom: String = (0..30).map(|x| buf[(x, 5)].symbol()).collect();
+        assert!(bottom.starts_with("╰ filter ❯ ") && bottom.contains("xyz ─╯"), "{bottom}");
+        terminal.backend_mut().assert_cursor_position((28 - 1, 5)); // after "z", before " ─╯"
+    }
+
+    #[test]
+    fn double_clicks_follow_the_file_not_the_row() {
+        let mut app = App::new("q".into(), Mode::Contents);
+        for h in [hit("a.txt", 2, 1), hit("b.txt", 1, 1)] {
+            app.add(h);
+        }
+        app.sort_files();
+        app.list_inner = Rect::new(1, 1, 20, 5);
+        let click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 2, row: 1, modifiers: KeyModifiers::NONE };
+        app.handle_mouse(click); // a.txt
+        app.files.swap(0, 1); // a re-sort moves b.txt into that row
+        app.handle_mouse(click);
+        assert!(app.message.is_none()); // not opened
+        assert_eq!(app.last_click.as_ref().unwrap().1, "b.txt");
+    }
+
+    #[test]
+    fn fuzzy_filter_matches_terms_in_order() {
+        assert!(fuzzy_match("rdmp", "plans/ROADMAP.md"));
+        assert!(fuzzy_match("plan  road", "plans/ROADMAP.md")); // every term, any order between them
+        assert!(!fuzzy_match("pmdr", "plans/ROADMAP.md")); // letters out of order
+        assert!(!fuzzy_match("plan xyz", "plans/ROADMAP.md"));
+        assert!(!fuzzy_match("rd", "src/main.rs")); // no d
+        assert!(!fuzzy_match("Rd", "plans/roadmap.md")); // uppercase: case-sensitive
+    }
+
+    #[test]
+    fn the_filter_narrows_the_list_without_searching() {
+        use KeyModifiers as M;
+        let press = |app: &mut App, code, mods| app.handle_key(KeyEvent::new(code, mods));
+        let mut app = App::new("q".into(), Mode::Contents);
+        for h in [hit("plans/ROADMAP.md", 3, 1), hit("src/main.rs", 2, 1), hit("README.md", 1, 1)] {
+            app.add(h);
+        }
+        app.sort_files();
+        let rows = |app: &App| app.view.iter().map(|&i| app.files[i].path.as_str()).collect::<Vec<_>>().join(" ");
+        press(&mut app, KeyCode::Char('f'), M::CONTROL);
+        for c in "rmd".chars() {
+            press(&mut app, KeyCode::Char(c), M::NONE);
+        }
+        assert_eq!((app.query.text.as_str(), app.filter.text.as_str()), ("q", "rmd"));
+        assert!(app.search_due.is_none()); // typing went to the filter
+        assert_eq!(rows(&app), "plans/ROADMAP.md README.md");
+        press(&mut app, KeyCode::Down, M::NONE);
+        assert_eq!(app.selected().unwrap().path, "README.md");
+        app.add(hit("docs/rmd.txt", 1, 1)); // streaming in: shown if it passes
+        app.add(hit("src/lib.rs", 1, 1));
+        assert_eq!(rows(&app), "plans/ROADMAP.md README.md docs/rmd.txt");
+        assert!(!press(&mut app, KeyCode::Esc, M::NONE)); // clears the filter, doesn't quit
+        assert_eq!((app.filtering, app.view.len()), (false, 5));
+        assert_eq!(app.selected().unwrap().path, "README.md"); // still on it
+        assert!(press(&mut app, KeyCode::Esc, M::NONE)); // now Esc quits
+    }
+
+    #[test]
+    fn shift_arrows_jump_between_hits() {
+        let mut app = App::new("q".into(), Mode::Contents);
+        app.preview = (1..=30)
+            .map(|n| PreviewLine { number: Some(n), text: "x".into(), hits: if n % 15 == 10 { vec![(0, 1)] } else { vec![] } })
+            .collect();
+        app.preview_area = Rect::new(0, 0, 42, 10);
+        let mut jumps = Vec::new();
+        for down in [true, true, true, false, false] {
+            app.jump_to_hit(down);
+            jumps.push(app.preview_scroll);
+        }
+        // Hits on lines 10 and 25 (rows 9 and 24), shown 3 rows below the top; no hit further on.
+        assert_eq!(jumps, [6, 21, 21, 6, 6]);
+    }
+
+    #[test]
+    fn fixed_strings_take_regex_characters_literally() {
+        let _serial = serial();
+        let mut app = App::new("(draft".into(), Mode::Names);
+        app.start_search();
+        assert!(app.message.is_some()); // not a valid regex
+        app.fixed = true;
+        app.start_search();
+        assert!(app.message.is_none() && app.pending == 1);
+        let mut cmd = app.command("rga");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--fixed-strings"]);
+        cmd = app.command("rg"); // rg --files has no pattern
+        assert_eq!(cmd.get_args().count(), 0);
+        // A file found only by name still previews its start (`-e ^` isn't taken literally).
+        let f = std::env::temp_dir().join(format!("grepvine-fixed-{}.txt", std::process::id()));
+        fs::write(&f, "first\nsecond\n").unwrap();
+        app.searches.clear();
+        app.add(FileHit { path: f.to_str().unwrap().into(), ..hit("", 0, 0) });
+        app.list.select(Some(0));
+        app.start_preview();
+        let start = Instant::now();
+        while app.preview_loading && start.elapsed() < Duration::from_secs(10) {
+            app.receive();
+        }
+        fs::remove_file(&f).unwrap();
+        assert_eq!(app.preview.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+    }
+
+    #[test]
+    fn dates_like_ls() {
+        let old = short_date(UNIX_EPOCH + Duration::from_secs(1_000_000_000)); // 2001-09-09 UTC
+        assert!(old.starts_with("Sep ") && old.ends_with("  2001") && old.len() == 12, "{old}");
+        let now = short_date(SystemTime::now());
+        assert!(now.len() == 12 && now.as_bytes()[9] == b':', "{now}");
     }
 
     #[test]
@@ -1920,22 +2281,22 @@ mod tests {
         let mut app = App::new("one two three".into(), Mode::Contents);
         press(&mut app, KeyCode::Left, M::ALT); // ⌥← (CSI form)
         press(&mut app, KeyCode::Char('b'), M::ALT); // ⌥← (Esc b form)
-        assert_eq!(app.cursor, 4);
+        assert_eq!(app.query.cursor, 4);
         press(&mut app, KeyCode::Right, M::CONTROL); // Ctrl+→ on Linux
-        assert_eq!(app.cursor, 7);
+        assert_eq!(app.query.cursor, 7);
         press(&mut app, KeyCode::Backspace, M::ALT); // ⌥⌫
-        assert_eq!((app.query.as_str(), app.cursor), ("one  three", 4));
+        assert_eq!((app.query.text.as_str(), app.query.cursor), ("one  three", 4));
         press(&mut app, KeyCode::Char('h'), M::CONTROL); // Ctrl+Backspace on Linux
-        assert_eq!(app.query, " three");
+        assert_eq!(app.query.text, " three");
         press(&mut app, KeyCode::End, M::NONE);
         press(&mut app, KeyCode::Char('u'), M::CONTROL); // ⌘⌫ as Ghostty/iTerm2 send it
-        assert_eq!((app.query.as_str(), app.cursor), ("", 0));
-        app.insert('x');
+        assert_eq!((app.query.text.as_str(), app.query.cursor), ("", 0));
+        press(&mut app, KeyCode::Char('x'), M::NONE);
         press(&mut app, KeyCode::Char('@'), M::CONTROL | M::ALT); // AltGr
         press(&mut app, KeyCode::Char('q'), M::ALT); // stray Alt combo: ignored
-        assert_eq!(app.query, "x@");
+        assert_eq!(app.query.text, "x@");
         app.paste("a\tb\n"); // a copied line: the newline isn't Enter, the tab isn't Tab
-        assert_eq!((app.query.as_str(), app.mode), ("x@a b", Mode::Contents));
+        assert_eq!((app.query.text.as_str(), app.mode), ("x@a b", Mode::Contents));
     }
 
     #[test]
@@ -1963,8 +2324,15 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(2_411_725), "2.3 MB");
         let f = std::env::temp_dir().join(format!("grepvine-lines-{}.txt", std::process::id()));
-        fs::write(&f, "a\nb\nc").unwrap();
-        assert_eq!(length(f.to_str().unwrap(), 5).as_deref(), Some("3 lines"));
+        let lines = |text: &[u8]| {
+            fs::write(&f, text).unwrap();
+            length(f.to_str().unwrap(), text.len() as u64)
+        };
+        assert_eq!(lines(b"a\nb\nc").as_deref(), Some("3 lines"));
+        assert_eq!(lines(b"a\nb\n").as_deref(), Some("2 lines"));
+        assert_eq!(lines(b"").as_deref(), Some("0 lines"));
+        assert_eq!(lines(&b"x\n".repeat(100_000)).as_deref(), Some("100000 lines")); // several chunks
+        assert_eq!(lines(b"PK\x03\x04\0\0"), None); // binary
         fs::remove_file(&f).unwrap();
     }
 }

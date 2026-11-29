@@ -15,18 +15,20 @@
 - Every subprocess is wrapped in `Group`, whose `Drop` kills the whole process group (rga → rg → rga-preproc). Every job has an id; messages from replaced jobs are dropped.
 - Signals: the groups don't get the terminal's SIGHUP, so `on_quit_signal` kills the registered groups (`GROUPS`) itself. On SIGHUP it then dies at once: crossterm 0.29's mio source spins forever reading a closed tty, so the event loop can never be relied on after a hangup. SIGTERM/SIGINT set `QUIT` and exit through the loop, restoring the terminal.
 - Results carry size and mtime (stat'ed in the reader threads) for sorting: hits (default), name, path, type, modified, size; Ctrl-S / click on the list title / `--sort`; Ctrl-R / `-r` reverses. The order is remembered in `~/.config/grepvine/sort` (`--sort` overrides it for one run). The selection follows its file across re-sorts once the user has moved it (`touched`), else stays on top.
-- A finished search is cached per mode (`cache`); switching back with the same query restores it instead of searching again.
+- A finished search is cached per mode (`cache`); switching back with the same query restores it instead of searching again. Ctrl-O and Ctrl-L (fixed strings, `-F`) clear the cache.
+- The list shows `view`: indices into `files` that pass the fuzzy filter (`fuzzy_match`, fzf-style subsequence per word, smart case), rebuilt after every sort and filter edit; new results are appended to it. `list`'s selection and offset count rows of `view`, so go through `selected()`.
+- Shift-↓/↑ jump between hit lines in the preview (`jump_to_hit` measures wrapped rows with `Paragraph::line_count`). Double-click opens. Sorting by size or date shows that column instead of hit counts (`short_date`: `ls -l` style, via `localtime_r`).
 - Big result sets (tested with 200k): new results are appended unsorted and re-sorted at most every 4× the last sort's cost while a search runs (`unsorted`, `sort_cost`); `draw_list` builds only the visible rows. Keep both, or typing lags.
 - Typing is debounced 100 ms, preview 50 ms (300 ms while a search streams in and the untouched top row keeps changing). The event loop polls every 30 ms, drains all pending events, and redraws only when something changed (`dirty`: an event, a job message, a started search/preview, an expiring note). Idle, it uses no CPU and writes nothing.
 - rga's stderr is read (rg's is dropped); `telling_line` picks the innermost "Caused by" line. It's shown in the footer when a search finds nothing, and in the preview pane when the preview is empty. Footer messages: `notify` (expires after 3 s) or `error` (stays until the next search).
 - Output lines that aren't UTF-8 are skipped (only `rg --files` prints raw bytes), so non-UTF-8 file names aren't found by name.
 - Mouse capture is on (divider drag, pill clicks, wheel). Rects from the last draw are stored on `App` for hit-testing.
 - Look: `THEMES` at the top of `main.rs` (truecolor roles: accent, hit, title, …; downsampled to xterm-256 when `COLORTERM` isn't truecolor). Built-in themes: grape (default, the user's pick: deep purple, matches in red like rga), lagoon, vintage, brass. Chosen via `--theme` > `$GREPVINE_THEME` > `~/.config/grepvine/theme` (written by Ctrl-T). The user wants it colorful and stylish (Bubble Tea-like), not grey, and not a copy of Charm's pink/purple. A new theme is just one more `Theme` entry.
-- Query editing follows macOS text fields (⌥ word-wise, ⌘ line-wise) and Linux (Ctrl word-wise), plus the readline keys macOS terminals translate those into (Esc b/f, Esc DEL, Ctrl-U/W/K/A/E). Covered by the `mac_and_linux_editing_keys` test.
+- Text fields are `Input`s (the query, and the list filter that Ctrl-F focuses; `filtering`); keys the app doesn't claim go to `Input::edit`. Editing follows macOS text fields (⌥ word-wise, ⌘ line-wise) and Linux (Ctrl word-wise), plus the readline keys macOS terminals translate those into (Esc b/f, Esc DEL, Ctrl-U/W/K/A/E). Covered by the `mac_and_linux_editing_keys` test.
 
 ## What's next
 
-Steps 1–8 of "Status" in `plans/ROADMAP.md` are done. Remaining items there are optional polish (hit navigation, fixed-string toggle, fuzzy filtering, …); ask the user before starting them.
+Everything in "Status" in `plans/ROADMAP.md` is done. Ask the user before starting anything new.
 
 ## Conventions
 

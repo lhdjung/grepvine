@@ -38,6 +38,7 @@ grepvine -n report        # search file names
 | `-n`, `--names` | search file and folder names |
 | `-b`, `--both` | search both (same as `-c -n`) |
 | `-a`, `--all` | include ignored and hidden files |
+| `-F`, `--fixed-strings` | match the query as plain text, not as a regular expression |
 | `--sort KEY` | `hits` (default), `name`, `path`, `type`, `modified` or `size` |
 | `-r`, `--reverse` | reverse the sort order |
 | `--theme NAME` | `grape` (default), `lagoon`, `vintage` or `brass` |
@@ -46,33 +47,38 @@ grepvine -n report        # search file names
 
 - **What to search:** Contents, Names or Both, shown in the menu at the top right. Switch with Tab / Shift-Tab or a click. Results you switch away from are kept: switching back with the same query shows them again instantly.
 - **Queries** are regular expressions, as in ripgrep: `grape|wine`, `report.*2024`, `\bvine\b`. Matching ignores case unless the query has an uppercase letter. A space is just a character: `invoice 2024` finds that phrase, not files with both words.
+- **Plain text:** press Ctrl-L, click `.*`, or start with `-F` to match the query literally, so `(draft)` or `c++` find exactly that. The `.*` pill is lit while the query is a regular expression.
+- **Filtering the results:** Ctrl-F moves the cursor to the filter at the bottom of the list, which narrows the results without searching again. It matches letters in order anywhere in the path, as in fzf: `rdmp` finds `plans/ROADMAP.md`; several words must all match. Ctrl-F goes back to the query and keeps the filter; Esc clears it.
 - **Name search** matches the file or folder name, not the folders above it. End the query with `/` to find only folders: `plan/` finds `plans/`, and `/` alone lists all folders. Selecting a folder previews the files inside it.
 - **Which files:** like ripgrep, grepvine skips files listed in `.gitignore` and hidden files (names starting with a dot). Press Ctrl-O, click "all files", or start with `-a` to include them. `.git` folders always stay out.
 
-The preview shows up to 300 matches with 3 lines of context around each. For a file that only matched by name, it shows the start of the file. The bar at the bottom shows the file type, size, number of lines (text) or pages (PDF), and the path.
+The preview shows up to 300 matches with 3 lines of context around each; Shift-↓ and Shift-↑ jump to the next and previous match. For a file that only matched by name, it shows the start of the file. The bar at the bottom shows the file type, size, number of lines (text) or pages (PDF), and the path.
 
 If rga can't read a file, for example because `pdftotext` isn't installed, the preview says why. A search that finds nothing shows rga's error at the bottom.
 
 ## Opening files
 
-Enter opens the selected file in its default app (`open` on macOS, `xdg-open` on Linux), or a folder in Finder or your file manager. Markdown notes inside an [Obsidian](https://obsidian.md) vault open in Obsidian instead, since vault notes aren't meant to be opened on their own. grepvine finds vaults by their `.obsidian` folder.
+Enter (or a double-click) opens the selected file in its default app (`open` on macOS, `xdg-open` on Linux), or a folder in Finder or your file manager. Markdown notes inside an [Obsidian](https://obsidian.md) vault open in Obsidian instead, since vault notes aren't meant to be opened on their own. grepvine finds vaults by their `.obsidian` folder.
 
 ## Keys
 
 | Key | |
 |---|---|
-| Enter | open the selected file |
+| Enter, double-click | open the selected file |
 | ↑ ↓ (or Ctrl-P, Ctrl-N) | select the previous or next result |
+| Shift-↓ Shift-↑ | jump to the next or previous match in the preview |
 | PgUp, PgDn | scroll the preview |
+| Ctrl-F | filter the results (again: back to the query; Esc clears the filter) |
+| Ctrl-L | match the query as plain text or as a regular expression |
 | Tab, Shift-Tab | switch between Contents, Names and Both |
 | Ctrl-O | include or skip ignored and hidden files |
 | Ctrl-S | next sort order |
 | Ctrl-R | reverse the sort order |
 | Ctrl-T | next color theme |
 | Shift-← → | make the file list narrower or wider |
-| Esc, Ctrl-C | quit |
+| Esc, Ctrl-C | quit (Esc clears the filter first while it has the cursor) |
 
-**Editing the query** works like a text field:
+**Editing the query** (or the filter) works like a text field:
 
 | | macOS | Linux |
 |---|---|---|
@@ -87,11 +93,11 @@ Pasting puts the text into the query; line breaks and tabs in it become spaces, 
 
 Readline keys work everywhere: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Alt-B, Alt-F, Alt-D. On macOS, the ⌥ and ⌘ shortcuts depend on the terminal translating them into those keys. Ghostty does this by default for ⌘⌫, ⌘←/→ and ⌥←/→; if ⌥⌫ deletes only one character, add `keybind = alt+backspace=text:\x1b\x7f` to Ghostty's config. In iTerm2 and Terminal.app, set Option to act as Meta (Esc+) for the ⌥ shortcuts; ⌘ shortcuts there need custom key mappings, so use Ctrl-U, Ctrl-A and Ctrl-E instead.
 
-**Mouse:** click a result to select it; click Contents, Names, Both, "all files" or the sort label to change them; drag the line between the two panels to resize them; scroll the list or the preview with the wheel.
+**Mouse:** click a result to select it, double-click to open it; click Contents, Names, Both, `.*`, "all files" or the sort label to change them; drag the line between the two panels to resize them; scroll the list or the preview with the wheel.
 
 ## Settings
 
-- **Sorting:** by number of hits (default), name, path, type (folders first, then by extension), last modified (newest first) or size (largest first). The selection stays on its file when the order changes.
+- **Sorting:** by number of hits (default), name, path, type (folders first, then by extension), last modified (newest first) or size (largest first). Sorting by date or size shows it in the list in place of the hit count. The selection stays on its file when the order changes.
 - **Themes:** `grape` (deep purple, matches in red), `lagoon`, `vintage` and `brass`. In terminals without true color they're approximated with 256 colors.
 - **Remembered between runs:** the theme (Ctrl-T) and sort order (Ctrl-S, Ctrl-R), in `~/.config/grepvine/` (or `$XDG_CONFIG_HOME/grepvine/`). `--theme`, `$GREPVINE_THEME` and `--sort` override them for one run.
 
