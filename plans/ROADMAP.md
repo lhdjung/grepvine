@@ -43,4 +43,4 @@ Manually integrating rga with fzf is clunky. `ff.sh` holds the Bash function thi
 
 ## Name
 
-**grepvine** ("heard it through the grepvine"), chosen 2026-11-29. Free on crates.io at that time.
+**grepvine** ("heard it through the grepvine"), chosen 2026-11-29. Published on crates.io as `grepvine` 0.1.0 the same day.

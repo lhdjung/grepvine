@@ -16,11 +16,13 @@ brew install ripgrep-all ripgrep    # macOS
 
 On Linux, see [rga's install instructions](https://github.com/phiresky/ripgrep-all#installation). Optionally install `pdfinfo` (part of poppler) to see page counts for PDFs.
 
-Then build grepvine from this folder with Rust:
+Then install grepvine with Rust's `cargo`:
 
 ```sh
-cargo install --path .
+cargo install grepvine
 ```
+
+Or build it from a checkout of this repository with `cargo install --path .`.
 
 ## Usage
 
