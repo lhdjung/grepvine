@@ -40,6 +40,7 @@ Manually integrating rga with fzf is clunky. `ff.sh` holds the Bash function thi
 7. ✅ Sorting (hits, name, path, type, modified, size; Ctrl-S, click, `--sort`; Ctrl-R / `-r` reverses; remembered in `~/.config/grepvine/sort`) and per-mode result cache (switching back restores a finished search instantly).
 8. ✅ Directories in name search (` DIR ` badge; a trailing `/` in the query, e.g. `plan/`, limits name search to folders, hinted on the empty screen; the preview lists the files inside; Enter opens it in Finder / the file manager). `-a`/`--all` and Ctrl-O (or a click on "all files") include ignored and hidden files, `.git` excluded. Startup check for `rga`/`rg` with install hint.
 9. ✅ Polish: Shift-↓/↑ jump between hits in the preview (plain n/N would type into the query); Ctrl-L / `-F` / a click on `.*` matches the query as plain text; Ctrl-F fuzzy-filters the result list (fzf-style, in the list's bottom border; Esc clears it); double-click opens; sorting by size or date shows that column in the list instead of hit counts.
+10. ✅ File patterns (`-g` / Ctrl-G, `--iglob` each, in the search bar's bottom border; bad globs turn it red); Ctrl-C stops a running search and keeps what it found; Ctrl-X / a click on the footer error lists every file rga couldn't read, with why; invalid regexes and empty results explain themselves in the list (with what to try next); preview wraps with continuation rows indented past the line numbers; brighter selection bar.
 
 ## Name
 
