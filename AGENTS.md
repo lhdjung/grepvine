@@ -12,7 +12,7 @@
 - Content search spawns `rga --json -- <query>` (only the per-file `end` records are parsed); name search spawns `rg --files` and filters basenames with a smart-case `regex`. Both stream into one list keyed by path.
 - The preview runs a separate `rga --json -n -C 3` on the selected file only, so memory stays bounded and rga's cache keeps it fast.
 - Every subprocess is wrapped in `Group`, whose `Drop` kills the whole process group (rga → rg → rga-preproc). Every job has an id; messages from replaced jobs are dropped.
-- Results carry size and mtime (stat'ed in the reader threads) for sorting: hits (default), name, path, type, modified, size; Ctrl-S / click on the list title / `--sort`. The selection follows its file across re-sorts once the user has moved it (`touched`), else stays on top.
+- Results carry size and mtime (stat'ed in the reader threads) for sorting: hits (default), name, path, type, modified, size; Ctrl-S / click on the list title / `--sort`; Ctrl-R / `-r` reverses. The order is remembered in `~/.config/grepvine/sort` (`--sort` overrides it for one run). The selection follows its file across re-sorts once the user has moved it (`touched`), else stays on top.
 - A finished search is cached per mode (`cache`); switching back with the same query restores it instead of searching again.
 - Typing is debounced 100 ms, preview 50 ms. Event loop polls every 30 ms and drains all pending events per frame.
 - Mouse capture is on (divider drag, pill clicks, wheel). Rects from the last draw are stored on `App` for hit-testing.
@@ -21,7 +21,7 @@
 
 ## What's next
 
-Steps 1–7 of "Status" in `plans/ROADMAP.md` are done. Remaining items there are optional polish (hit navigation, fixed-string toggle, fuzzy filtering, reverse sort, …); ask the user before starting them.
+Steps 1–7 of "Status" in `plans/ROADMAP.md` are done. Remaining items there are optional polish (hit navigation, fixed-string toggle, fuzzy filtering, …); ask the user before starting them.
 
 ## Conventions
 

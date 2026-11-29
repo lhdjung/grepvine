@@ -36,8 +36,8 @@ Manually integrating rga with fzf is clunky. `ff.sh` holds the Bash function thi
 4. ✅ Enter opens the selected file without quitting; Markdown inside an Obsidian vault opens via `obsidian://`.
 5. ✅ Info bar: type badge, name, size, lines (text) or pages (PDF via `pdfinfo`), path; key hints / messages on the right. Type badges also in the list.
 6. ✅ Look & feel: truecolor themes (grape = default: deep purple, soft violet, matches in red like rga; also lagoon, vintage, brass), switchable with `--theme`, `$GREPVINE_THEME` or Ctrl-T (remembered in `~/.config/grepvine/theme`), xterm-256 fallback; rounded borders, pill titles; mode menu sits right next to its `tab` hint and is clickable; text-field editing in the query (←/→, Home/End; macOS: ⌥←/→ ⌥⌫ word-wise, ⌘⌫ to line start; Linux: Ctrl+←/→ Ctrl+Backspace; readline Ctrl-A/E/U/K/W, Alt-B/F/D); resizable panels (drag the divider or Shift-←/→); mouse wheel scrolls list/preview; long paths are shortened from the left so the file name stays visible.
-7. ✅ Sorting (hits, name, path, type, modified, size; Ctrl-S, click, `--sort`) and per-mode result cache (switching back restores a finished search instantly).
-8. ⬜ Later, if missed: jump between hits (n/N), regex vs. fixed-string toggle, fuzzy filtering of the result list, double-click to open, reverse sort order, showing size/date in the list when sorting by them, remembering the sort order like the theme.
+7. ✅ Sorting (hits, name, path, type, modified, size; Ctrl-S, click, `--sort`; Ctrl-R / `-r` reverses; remembered in `~/.config/grepvine/sort`) and per-mode result cache (switching back restores a finished search instantly).
+8. ⬜ Later, if missed: jump between hits (n/N), regex vs. fixed-string toggle, fuzzy filtering of the result list, double-click to open, showing size/date in the list when sorting by them.
 
 ## Name
 

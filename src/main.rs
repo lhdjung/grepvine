@@ -35,9 +35,11 @@ usage: grepvine [-c|--contents] [-n|--names] [-b|--both] [--] [query...]
   -n, --names     search file names
   -b, --both      search both
   --sort KEY      hits (default), name, path, type, modified or size
+  -r, --reverse   reverse the sort order
   --theme NAME    grape (default), lagoon, vintage or brass (also $GREPVINE_THEME)
 In the TUI, Tab / Shift-Tab (or a click) switch modes, Ctrl-S cycles the sort order,
-and Ctrl-T cycles themes (remembered in ~/.config/grepvine/theme).";
+Ctrl-R reverses it, and Ctrl-T cycles themes. Sort order and theme are remembered
+in ~/.config/grepvine/.";
 
 /// Colors by role. Truecolor; downsampled to xterm-256 where COLORTERM doesn't say truecolor.
 #[derive(Clone, Copy)]
@@ -231,6 +233,7 @@ struct App {
     /// The user moved the selection; keep it on that file while results stream in and get re-sorted.
     touched: bool,
     sort: Sort,
+    reverse: bool,
     cache: [Option<Cached>; 3],
     /// Every search/preview job gets a fresh id; messages from older jobs are dropped.
     next_id: u64,
@@ -278,6 +281,7 @@ impl App {
             list: ListState::default(),
             touched: false,
             sort: Sort::Hits,
+            reverse: false,
             cache: Default::default(),
             next_id: 0,
             search_id: 0,
@@ -494,6 +498,9 @@ impl App {
             }
             Sort::Size => self.files.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| by_path(a, b))),
         }
+        if self.reverse {
+            self.files.reverse();
+        }
         // ponytail: rebuilds the index on every batch of results; fine for thousands of files.
         self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
         let at = keep.and_then(|p| self.index.get(&p).copied()).unwrap_or(0);
@@ -503,8 +510,15 @@ impl App {
     fn cycle_sort(&mut self) {
         let i = SORTS.iter().position(|&s| s == self.sort).unwrap();
         self.sort = SORTS[(i + 1) % SORTS.len()];
+        self.resort();
+    }
+
+    /// Re-sorts after the user changed the order, and remembers the order for next time.
+    fn resort(&mut self) {
         self.touched = true; // keep looking at the same file
         self.sort_files();
+        let rev = if self.reverse { " reverse" } else { "" };
+        save_config("sort", &format!("{}{rev}", self.sort.label()));
     }
 
     fn move_selection(&mut self, down: bool) {
@@ -635,14 +649,15 @@ impl App {
             KeyCode::Char('t') if ctrl => {
                 self.theme = (self.theme + 1) % THEMES.len();
                 let name = THEMES[self.theme].name;
-                if let Some(file) = theme_file() {
-                    let _ = fs::create_dir_all(file.parent().unwrap()); // best effort
-                    let _ = fs::write(file, name);
-                }
+                save_config("theme", name);
                 let msg = format!("theme: {name} · ctrl-t for next");
                 self.message = Some((msg, THEMES[self.theme].accent));
             }
             KeyCode::Char('s') if ctrl => self.cycle_sort(),
+            KeyCode::Char('r') if ctrl => {
+                self.reverse = !self.reverse;
+                self.resort();
+            }
             KeyCode::Tab => self.set_mode(self.mode.cycle(1)),
             KeyCode::BackTab => self.set_mode(self.mode.cycle(MODES.len() - 1)),
             KeyCode::Left if shift => self.resize(-5),
@@ -792,6 +807,7 @@ impl App {
         let sort = Line::from(vec![
             " sort ".fg(t.muted),
             self.sort.label().fg(t.secondary).bold(),
+            if self.reverse { " rev".fg(t.accent).bold() } else { "".into() },
             " ^s ".fg(t.accent),
         ]);
         let w = sort.width() as u16;
@@ -1116,22 +1132,43 @@ fn percent_encode(s: &str) -> String {
         .collect()
 }
 
-/// Where Ctrl-T remembers the theme: $XDG_CONFIG_HOME/grepvine/theme or ~/.config/grepvine/theme.
-fn theme_file() -> Option<PathBuf> {
+/// Remembered settings (theme, sort): $XDG_CONFIG_HOME/grepvine/NAME or ~/.config/grepvine/NAME.
+fn config_file(name: &str) -> Option<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
-    Some(config.join("grepvine/theme"))
+    Some(config.join("grepvine").join(name))
 }
 
-fn parse_args() -> (Mode, String, usize, Sort) {
+fn load_config(name: &str) -> Option<String> {
+    fs::read_to_string(config_file(name)?).ok()
+}
+
+fn save_config(name: &str, value: &str) {
+    if let Some(file) = config_file(name) {
+        let _ = fs::create_dir_all(file.parent().unwrap()); // best effort
+        let _ = fs::write(file, value);
+    }
+}
+
+fn find_sort(key: &str) -> Option<Sort> {
+    SORTS.iter().copied().find(|s| s.label() == key)
+}
+
+/// A remembered sort order: "KEY" or "KEY reverse".
+fn parse_sort(saved: &str) -> Option<(Sort, bool)> {
+    let mut words = saved.split_whitespace();
+    let sort = find_sort(words.next()?)?;
+    Some((sort, words.next() == Some("reverse")))
+}
+
+fn parse_args() -> (Mode, String, usize, Sort, bool) {
     let mut mode = Mode::Contents;
     // Precedence: --theme, then $GREPVINE_THEME, then the last Ctrl-T choice.
-    let mut theme = std::env::var("GREPVINE_THEME")
-        .ok()
-        .or_else(|| fs::read_to_string(theme_file()?).ok())
-        .unwrap_or_default();
-    let mut sort = Sort::Hits;
+    let mut theme = std::env::var("GREPVINE_THEME").ok().or_else(|| load_config("theme")).unwrap_or_default();
+    // --sort replaces the remembered order (including its direction); -r reverses either.
+    let (mut sort, mut reverse) = load_config("sort").as_deref().and_then(parse_sort).unwrap_or((Sort::Hits, false));
+    let mut cli_reverse = false;
     let mut words = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1142,11 +1179,13 @@ fn parse_args() -> (Mode, String, usize, Sort) {
             "--theme" => theme = args.next().unwrap_or_default(),
             "--sort" => {
                 let key = args.next().unwrap_or_default();
-                sort = *SORTS.iter().find(|s| s.label() == key).unwrap_or_else(|| {
+                sort = find_sort(&key).unwrap_or_else(|| {
                     eprintln!("unknown sort: {key}\n{USAGE}");
                     std::process::exit(2);
                 });
+                reverse = false;
             }
+            "-r" | "--reverse" => cli_reverse = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -1160,7 +1199,7 @@ fn parse_args() -> (Mode, String, usize, Sort) {
         }
     }
     let theme = THEMES.iter().position(|t| t.name == theme.trim()).unwrap_or(0);
-    (mode, words.join(" "), theme, sort)
+    (mode, words.join(" "), theme, sort, reverse || cli_reverse)
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
@@ -1192,9 +1231,9 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    let (mode, query, theme, sort) = parse_args();
+    let (mode, query, theme, sort, reverse) = parse_args();
     let mut app = App::new(query, mode);
-    (app.theme, app.sort) = (theme, sort);
+    (app.theme, app.sort, app.reverse) = (theme, sort, reverse);
     app.start_search();
     let mut terminal = ratatui::init();
     execute!(io::stdout(), EnableMouseCapture)?;
@@ -1289,6 +1328,13 @@ mod tests {
             assert_eq!(order(&app), expected, "{sort:?}");
             assert_eq!(app.selected().unwrap().path, "c/x.md", "{sort:?}");
         }
+        app.reverse = true; // modified, newest last
+        app.sort_files();
+        assert_eq!(order(&app), "a/y.pdf c/x.md b/z.txt");
+        assert_eq!(app.selected().unwrap().path, "c/x.md");
+        assert_eq!(parse_sort("size reverse\n"), Some((Sort::Size, true)));
+        assert_eq!(parse_sort("name"), Some((Sort::Name, false)));
+        assert_eq!(parse_sort("bogus"), None);
         app.add(hit("c/x.md", 0, 20)); // the same file found by name: merged, not duplicated
         assert_eq!(app.files.len(), 3);
     }
