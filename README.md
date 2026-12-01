@@ -31,7 +31,11 @@ grepvine                  # start empty, then type
 grepvine "invoice 2024"   # start with a query
 grepvine -n report        # search file names
 grepvine -g '*.pdf' tax   # search only PDFs
+grepvine -g .rs           # list all Rust files
+vim "$(grepvine)"         # pick a file for another command
 ```
+
+When grepvine's output goes to a pipe or a `$(…)`, Enter prints the selected path and quits instead of opening the file, as fzf does. Quitting without choosing exits with status 130, so `f=$(grepvine) && vim "$f"` does nothing then.
 
 | Flag | |
 |---|---|
@@ -47,18 +51,18 @@ grepvine -g '*.pdf' tax   # search only PDFs
 | `-r`, `--reverse` | reverse the sort order |
 | `--theme NAME` | `grape` (default), `lagoon`, `vintage`, `brass` or `terminal` |
 
-Options can also be written as `--sort=size`, and short ones combined: `-nr`.
+Options can also be written as `--sort=size`, and short ones combined: `-nr`, `-g*.pdf`.
 
 ## Searching
 
 - **What to search:** Contents, Names or Both, shown in the menu at the top right. Switch with Tab / Shift-Tab or a click. Results you switch away from are kept: switching back with the same query shows them again instantly.
 - **Queries** are regular expressions, as in ripgrep: `grape|wine`, `report.*2024`, `\bvine\b`. Matching ignores case. A space is just a character: `invoice 2024` finds that phrase, not files with both words.
-- **Plain text:** press Ctrl-L, click `.*`, or start with `-F` to match the query literally, so `(draft)` or `c++` find exactly that. The `.*` pill is lit while the query is a regular expression. If the query isn't a valid regular expression, the search bar turns red and the list says why.
-- **Match case, whole words:** Ctrl-Y (or a click on `Aa`, or `-s`) matches case, so `Plan` doesn't find `plan`. Ctrl-D (or a click on `ab`, or `-w`) finds whole words only, so `plan` doesn't find `plans` or `explanation`. Both are off at start and lit while on; in a narrow window, their pills only show while they're on.
+- **Plain text:** press Ctrl-O then `r`, click `.*`, or start with `-F` to match the query literally, so `(draft)` or `c++` find exactly that. The `.*` pill is lit while the query is a regular expression. If the query isn't a valid regular expression, the search bar turns red and the list says why.
+- **Match case, whole words:** Ctrl-O then `c` (or a click on `Aa`, or `-s`) matches case, so `Plan` doesn't find `plan`. Ctrl-O then `w` (or a click on `ab`, or `-w`) finds whole words only, so `plan` doesn't find `plans` or `explanation`. Both are off at start and lit while on; in a narrow window, their pills only show while they're on.
 - **Filtering the results:** Ctrl-F moves the cursor to the filter at the bottom of the list, which narrows the results without searching again. It matches letters in order anywhere in the path, as in fzf: `rdmp` finds `plans/ROADMAP.md`; several words must all match. Ctrl-F goes back to the query and keeps the filter; Esc clears it. The right end of the field says so while it has the cursor.
 - **Name search** matches the file or folder name, not the folders above it. End the query with `/` to find only folders: `plan/` finds `plans/`, and `/` alone lists all folders. Selecting a folder previews the files inside it. To stay fast, name search reuses the list of files for 30 seconds, so a file created meanwhile can take that long to show up by name.
-- **Which files:** like ripgrep, grepvine skips files listed in `.gitignore` and hidden files (names starting with a dot). Press Ctrl-O, click "all files", or start with `-a` to include them. `.git` folders always stay out.
-- **File patterns:** Ctrl-G moves the cursor to "files" at the bottom of the search bar (or start with `-g`). Patterns there limit the search to matching files, in contents and names: `*.pdf` searches only PDFs, `*.pdf *.docx` both, `!*.log` everything but log files, `!old/` skips folders named `old`. They're globs as in `.gitignore`, separated by spaces, ignoring case. Unlike the filter, they make a search faster, because other files aren't read at all. Ctrl-G goes back to the query; Esc clears them. The right end of the field says so while it has the cursor.
+- **Which files:** like ripgrep, grepvine skips files listed in `.gitignore` and hidden files (names starting with a dot). Press Ctrl-O then `a`, click "all files", or start with `-a` to include them. `.git` folders always stay out.
+- **File patterns:** Ctrl-G moves the cursor to "files" at the bottom of the search bar (or start with `-g`). Patterns there limit the search to matching files, in contents and names: `*.pdf` searches only PDFs, `*.pdf *.docx` both, `!*.log` everything but log files, `!old/` skips folders named `old`. They're globs as in `.gitignore`, separated by spaces, ignoring case; a bare extension like `.pdf` means `*.pdf`. With an empty query they list every matching file, so `.rs` alone shows all Rust files (folders aren't listed then). Unlike the filter, they make a search faster, because other files aren't read at all. Ctrl-G goes back to the query; Esc clears them. The right end of the field says so while it has the cursor.
 
 When nothing is found, the list suggests what to try: ignoring case or matching parts of words (if those are on), another mode, including ignored and hidden files, or changing the file patterns.
 
@@ -66,34 +70,35 @@ The preview shows up to 300 matching lines with 3 lines of context around each; 
 
 If rga can't read some files, for example because `pdftotext` isn't installed or a PDF is broken, the bar at the bottom says so after the search. Ctrl-X (or a click on that message) lists every such file with the reason, e.g. pdftotext's "Couldn't read xref table"; Esc closes the list. The preview of such a file says why too.
 
-A long search can be stopped with Ctrl-C (the list title says "searching… ^c stops"); what was found so far stays. Ctrl-C again quits.
+While a new search runs, the previous results stay until the first new one comes in. A long search can be stopped with Ctrl-C (the list title says "searching… ^c stops"); what was found so far stays. Ctrl-C again quits.
 
 ## Opening files
 
 Enter (or a double-click) opens the selected file in its default app (`open` on macOS, `xdg-open` on Linux), or a folder in Finder or your file manager. Markdown notes inside an [Obsidian](https://obsidian.md) vault open in Obsidian instead, since vault notes aren't meant to be opened on their own. grepvine finds vaults by their `.obsidian` folder.
 
+Ctrl-V opens the selected file in your editor (`$VISUAL`, else `$EDITOR`, else `vi`) at the match the preview's border counts as current, so Shift-↓ to a match, then Ctrl-V. grepvine passes the line as `FILE:LINE` to fresh, Helix, Sublime Text and Zed, as `-g FILE:LINE` to VS Code and Cursor, and as `+LINE` to the rest (vi, Vim, Neovim, nano, Emacs, micro, …). A terminal editor takes over the window; grepvine comes back when you quit it.
+
 ## Keys
 
 | Key | |
 |---|---|
-| Enter, double-click | open the selected file |
+| Enter, double-click | open the selected file (print its path and quit, when the output is piped) |
+| Ctrl-V | open the selected file in your editor, at the current match |
 | ↑ ↓ (or Ctrl-P, Ctrl-N) | select the previous or next result |
 | ⌥↑ ⌥↓ (Alt-↑ Alt-↓) | scroll the list; the selection stays unless it would scroll out of view |
 | Shift-↓ Shift-↑ | jump to the next or previous match in the preview |
 | PgUp, PgDn | scroll the preview |
 | Ctrl-F | filter the results (again: back to the query; Esc clears the filter) |
 | Ctrl-G | edit the file patterns (again: back to the query; Esc clears them) |
-| Ctrl-L | match the query as plain text or as a regular expression |
-| Ctrl-Y | match case or ignore it |
-| Ctrl-D | match whole words only or anywhere |
+| Ctrl-O, then `c` `w` `r` `a` | toggle match case (`Aa`), whole words (`ab`), regular expression (`.*`), all files; while it waits for the letter, each toggle shows its letter, and Esc cancels |
 | Tab, Shift-Tab | switch between Contents, Names and Both |
-| Ctrl-O | include or skip ignored and hidden files |
+| Ctrl-L | repaint the screen |
 | Ctrl-X | list the files rga couldn't read |
 | Ctrl-S | next sort order |
 | Ctrl-R | reverse the sort order |
 | Ctrl-T | next color theme |
 | Shift-← → | make the file list narrower or wider |
-| Esc, Ctrl-C | quit (Esc clears the filter or the file patterns first while they have the cursor; Ctrl-C stops a running search first) |
+| Esc, Ctrl-C | quit (Esc clears the filter or the file patterns first while they have the cursor; Ctrl-C stops a running search first); Ctrl-D quits too while the query is empty |
 
 **Editing the query** (or the filter, or the file patterns) works like a text field:
 
@@ -103,14 +108,15 @@ Enter (or a double-click) opens the selected file in its default app (`open` on 
 | move by word | ⌥← ⌥→ | Ctrl-← Ctrl-→ |
 | delete the word before the cursor | ⌥⌫ | Ctrl-Backspace, Ctrl-W |
 | delete to the start | ⌘⌫ | Ctrl-U |
+| delete the character after the cursor | Fn-⌫, Ctrl-D | Delete, Ctrl-D |
 | delete to the end | Ctrl-K | Ctrl-K |
 | jump to the start or end | ⌘← ⌘→, Home, End | Home, End |
 
 Pasting puts the text into the field with the cursor; line breaks and tabs in it become spaces, so a pasted line never opens a file.
 
-Readline keys work everywhere: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Alt-B, Alt-F, Alt-D. On macOS, the ⌥ and ⌘ shortcuts depend on the terminal translating them into those keys. Ghostty does this by default for ⌘⌫, ⌘←/→ and ⌥←/→; if ⌥⌫ deletes only one character, add `keybind = alt+backspace=text:\x1b\x7f` to Ghostty's config. In iTerm2 and Terminal.app, set Option to act as Meta (Esc+) for the ⌥ shortcuts; ⌘ shortcuts there need custom key mappings, so use Ctrl-U, Ctrl-A and Ctrl-E instead. If Backspace deletes a whole word, your terminal sends Ctrl-H for it (which is Ctrl-Backspace on Linux); set it to send `^?` (DEL) for Backspace.
+Readline keys work everywhere: Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-K, Ctrl-W, Ctrl-D, Alt-B, Alt-F, Alt-D. On macOS, the ⌥ and ⌘ shortcuts depend on the terminal translating them into those keys. Ghostty does this by default for ⌘⌫, ⌘←/→ and ⌥←/→; if ⌥⌫ deletes only one character, add `keybind = alt+backspace=text:\x1b\x7f` to Ghostty's config. In iTerm2 and Terminal.app, set Option to act as Meta (Esc+) for the ⌥ shortcuts; ⌘ shortcuts there need custom key mappings, so use Ctrl-U, Ctrl-A and Ctrl-E instead. If Backspace deletes a whole word, your terminal sends Ctrl-H for it (which is Ctrl-Backspace on Linux); set it to send `^?` (DEL) for Backspace.
 
-**Mouse:** click a result to select it, double-click to open it; click Contents, Names, Both, `Aa`, `ab`, `.*`, "all files" or the sort label to change them; click an error at the bottom to list the files rga couldn't read; drag the line between the two panels to resize them; scroll the list or the preview with the wheel or touchpad (scrolling the list keeps the selection, as ⌥↑ ⌥↓ do).
+**Mouse:** click a result to select it, double-click to open it; click Contents, Names, Both, `Aa`, `ab`, `.*`, "all files" or the sort label to change them; click an error at the bottom to list the files rga couldn't read; drag the line between the two panels to resize them; scroll the list or the preview with the wheel or touchpad (scrolling the list keeps the selection, as ⌥↑ ⌥↓ do). To select text, e.g. a path in the bottom bar, hold Shift while dragging (Option in iTerm2, Fn in Terminal.app), as grepvine takes over the mouse otherwise.
 
 ## Settings
 

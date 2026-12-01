@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal};
 use std::os::unix::fs::PermissionsExt;
@@ -16,14 +16,19 @@ use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    Clear as ClearScreen, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Clear, HighlightSpacing, List, ListItem, ListState, Padding, Paragraph,
 };
-use ratatui::{DefaultTerminal, Frame};
+use ratatui::backend::CrosstermBackend;
+use ratatui::{Frame, Terminal};
 use regex::{Regex, RegexBuilder};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -61,20 +66,16 @@ usage: grepvine [options] [--] [query...]
   -s, --case-sensitive match case (without it, case is ignored)
   -w, --word-regexp    match whole words only
   -g, --glob GLOB search only files matching GLOB, e.g. '*.pdf' ('!*.log' skips files;
-                  several go in one argument, separated by spaces, or in several -g)
+                  several go in one argument, separated by spaces, or in several -g;
+                  .pdf means *.pdf; without a query, lists the files they match)
   --sort KEY      hits (default), name, path, type, modified or size
   -r, --reverse   reverse the sort order
   --theme NAME    grape (default), lagoon, vintage, brass or terminal (the terminal's own
                   colors; also $GREPVINE_THEME)
 A query ending in / finds directories only by name, e.g. plan/ (/ alone: all of them).
-In the TUI, Ctrl-C stops a running search (again: quits), Ctrl-X lists the files rga couldn't read,
-Tab / Shift-Tab (or a click) switch modes, Ctrl-O toggles --all, Ctrl-L toggles -F,
-Ctrl-Y toggles -s, Ctrl-D toggles -w,
-Ctrl-G edits the file patterns (-g), Ctrl-F filters the results,
-Shift-Up/Down jump between hits in the preview,
-Ctrl-S cycles the sort order, Ctrl-R reverses it, and Ctrl-T cycles themes.
-Settings changed in the TUI (sort order, theme, mode, toggles, panel width) are remembered in
-~/.config/grepvine/; options override them for one run.";
+Settings changed in the TUI are remembered in ~/.config/grepvine/; options apply to one run.
+With output piped (vim \"$(grepvine)\"), Enter prints the selected path and quits.
+Keys: https://github.com/lhdjung/grepvine#keys";
 
 /// Colors by role. Truecolor; downsampled to xterm-256 where COLORTERM doesn't say truecolor.
 #[derive(Clone, Copy)]
@@ -272,12 +273,122 @@ struct FileHit {
     modified: SystemTime,
 }
 
+use results::Results;
+
+/// The results shown. Its fields are private, so they change only through these methods, which
+/// keep them consistent with each other.
+mod results {
+    use super::{FileHit, Sort, basename, extension};
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    pub struct Results {
+        /// In arrival order; only ever appended to, so indices into it stay valid.
+        files: Vec<FileHit>,
+        /// path -> index into `files`, to merge name and content hits.
+        index: HashMap<String, usize>,
+        /// Indices into `files` in sort order.
+        order: Vec<usize>,
+        /// The list's rows: the entries of `order` that pass the filter.
+        view: Vec<usize>,
+    }
+
+    impl Results {
+        /// Unsorted and unfiltered: every file is a row, in this order.
+        pub fn new(files: Vec<FileHit>) -> Self {
+            let index = files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+            let order: Vec<usize> = (0..files.len()).collect();
+            Results { files, index, view: order.clone(), order }
+        }
+
+        /// All of them, whether they pass the filter or not, in arrival order.
+        pub fn files(&self) -> &[FileHit] {
+            &self.files
+        }
+
+        /// The list's rows.
+        pub fn rows(&self) -> impl ExactSizeIterator<Item = &FileHit> {
+            self.view.iter().map(|&i| &self.files[i])
+        }
+
+        pub fn row(&self, row: usize) -> Option<&FileHit> {
+            self.files.get(*self.view.get(row)?)
+        }
+
+        /// The row showing `path`, if one does.
+        pub fn row_of(&self, path: &str) -> Option<usize> {
+            let i = self.index.get(path)?;
+            self.view.iter().position(|j| j == i)
+        }
+
+        /// Takes the files, leaving no results.
+        pub fn take(&mut self) -> Vec<FileHit> {
+            std::mem::take(self).files
+        }
+
+        /// Adds a result, merging name and content hits for the same file. A new file goes in a
+        /// new row at the end (if `shown`: it passes the filter) until the next sort.
+        pub fn add(&mut self, hit: FileHit, shown: bool) {
+            if let Some(&i) = self.index.get(&hit.path) {
+                let f = &mut self.files[i];
+                f.hits = f.hits.max(hit.hits);
+                f.name_match |= hit.name_match;
+                return;
+            }
+            let i = self.files.len();
+            if shown {
+                self.view.push(i);
+            }
+            self.index.insert(hit.path.clone(), i);
+            self.order.push(i);
+            self.files.push(hit);
+        }
+
+        /// Sorts the files, ties broken by path. Call `filter` after it: the rows don't change.
+        // ponytail: full re-sort (throttled while streaming); merge sorted batches if that ever matters.
+        pub fn sort(&mut self, sort: Sort, reverse: bool) {
+            let (files, order) = (&self.files, &mut self.order);
+            let mut by = |cmp: fn(&FileHit, &FileHit) -> std::cmp::Ordering| {
+                order.sort_by(|&a, &b| {
+                    let (a, b) = (&files[a], &files[b]);
+                    cmp(a, b).then_with(|| a.path.cmp(&b.path))
+                })
+            };
+            match sort {
+                Sort::Hits => by(|a, b| b.hits.cmp(&a.hits)),
+                Sort::Modified => by(|a, b| b.modified.cmp(&a.modified)),
+                Sort::Size => by(|a, b| b.size.cmp(&a.size)),
+                Sort::Name => order.sort_by_cached_key(|&i| (basename(&files[i].path).to_lowercase(), &files[i].path)),
+                Sort::Path => order.sort_by_cached_key(|&i| (files[i].path.to_lowercase(), &files[i].path)),
+                Sort::Type => order.sort_by_cached_key(|&i| {
+                    let f = &files[i];
+                    let ext = if f.dir { String::new() } else { extension(&f.path) };
+                    (!f.dir, ext, basename(&f.path).to_lowercase(), &f.path)
+                }),
+            }
+            if reverse {
+                order.reverse();
+            }
+        }
+
+        /// Rebuilds the rows: the files that pass, in sort order.
+        pub fn filter(&mut self, pass: impl Fn(&FileHit) -> bool) {
+            self.view = self.order.iter().copied().filter(|&i| pass(&self.files[i])).collect();
+        }
+    }
+}
+
 /// A finished search, kept per mode so switching back restores it instantly.
 struct Cached {
+    /// `App::search_key` when it was searched.
+    key: String,
     query: String,
     files: Vec<FileHit>,
     selected: Option<String>,
 }
+
+/// A preview row on screen, with the line number if it's the first row of a hit line.
+type Row = (Line<'static>, Option<u64>);
 
 struct PreviewLine {
     number: Option<u64>,
@@ -318,7 +429,9 @@ impl Drop for Group {
         unsafe { libc::kill(-pid, libc::SIGKILL) };
         // Unregistered only now, before the pid is reaped and could be reused.
         let _ = GROUPS.iter().find(|s| s.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok());
-        let _ = self.0.wait();
+        // Reaped in a thread: a child stuck in I/O (a network share, a disk spinning up) can take
+        // a while to die, and typing mustn't wait for it.
+        thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
     }
 }
 
@@ -329,24 +442,21 @@ struct App {
     /// Globs that limit which files are searched (-g / Ctrl-G), separated by spaces.
     globs: Input,
     focus: Focus,
-    /// Match the query as plain text, not as a regex (-F / Ctrl-L).
+    /// Match the query as plain text, not as a regex (-F / Ctrl-O r).
     fixed: bool,
-    /// Match case (-s / Ctrl-Y); otherwise case is ignored.
+    /// Match case (-s / Ctrl-O c); otherwise case is ignored.
     case: bool,
-    /// Match whole words only (-w / Ctrl-D).
+    /// Match whole words only (-w / Ctrl-O w).
     word: bool,
-    /// The query the current results belong to.
+    /// The query the results shown belong to, and how it was matched (`match_args`): the
+    /// preview searches with them, also while a newer search runs (`stale`).
     searched: String,
+    searched_args: Vec<&'static str>,
+    /// The same for the running search; they become `searched` once its results replace these.
+    searching: (String, Vec<&'static str>),
     mode: Mode,
-    /// Results in arrival order; only ever appended to, so indices into it stay valid.
-    files: Vec<FileHit>,
-    /// path -> index into `files`, to merge name and content hits.
-    index: HashMap<String, usize>,
-    /// Indices into `files` in sort order.
-    order: Vec<usize>,
-    /// The rows of the list: the entries of `order` that pass the filter.
-    /// `list`'s selection and offset count rows of `view`.
-    view: Vec<usize>,
+    results: Results,
+    /// Its selection and offset count rows of `results`.
     list: ListState,
     /// The user moved the selection; keep it on that file while results stream in and get re-sorted.
     touched: bool,
@@ -356,9 +466,17 @@ struct App {
     sort_cost: Duration,
     sort: Sort,
     reverse: bool,
-    /// Include ignored and hidden files (--all / Ctrl-O).
+    /// Include ignored and hidden files (--all / Ctrl-O a).
     all: bool,
+    /// Ctrl-O was pressed: the next key picks a toggle (c, w, r, a), shown by its pill.
+    choosing: bool,
+    /// Ctrl-L: the main loop repaints the whole screen.
+    redraw: bool,
     cache: [Option<Cached>; 3],
+    /// `search_key` of the current results.
+    key: String,
+    /// The results shown are the previous search's, until the current one finds something.
+    stale: bool,
     /// The folder listing, reused by name searches for LISTING_TTL.
     listing: Option<(Instant, Arc<Vec<String>>)>,
     /// Collects the listing while the current name search walks the folder.
@@ -393,7 +511,11 @@ struct App {
     preview_path: Option<String>,
     preview_due: Option<Instant>,
     preview_proc: Option<Group>,
+    /// `preview_id`, for the thread counting lines: it stops once that changes.
+    preview_current: Arc<AtomicU64>,
     preview: Vec<PreviewLine>,
+    /// `preview_rows`, for (preview_id, width, theme), and how many lines of `preview` it holds.
+    wrapped: ((u64, usize, usize), usize, Vec<Row>),
     preview_loading: bool,
     preview_scroll: u16,
     info: String,
@@ -413,6 +535,12 @@ struct App {
     sort_rect: Rect,
     /// For double-clicks: when and which file was clicked last (not the row: rows move on re-sort).
     last_click: Option<(Instant, String)>,
+    /// stdout isn't a terminal (`vim "$(grepvine)"`): Enter prints the selected path and quits.
+    print: bool,
+    /// The path Enter chose in `print` mode; the main loop quits and `main` prints it.
+    chosen: Option<String>,
+    /// Ctrl-V: a file (and line) for the main loop to open in the editor.
+    editing: Option<(String, Option<u64>)>,
     tx: Sender<(u64, Msg)>,
     rx: Receiver<(u64, Msg)>,
 }
@@ -429,11 +557,10 @@ impl App {
             case: false,
             word: false,
             searched: String::new(),
+            searched_args: Vec::new(),
+            searching: Default::default(),
             mode,
-            files: Vec::new(),
-            index: HashMap::new(),
-            order: Vec::new(),
-            view: Vec::new(),
+            results: Results::default(),
             list: ListState::default(),
             touched: false,
             unsorted: false,
@@ -442,7 +569,11 @@ impl App {
             sort: Sort::Hits,
             reverse: false,
             all: false,
+            choosing: false,
+            redraw: false,
             cache: Default::default(),
+            key: String::new(),
+            stale: false,
             listing: None,
             walk: None,
             current: Arc::default(),
@@ -465,7 +596,9 @@ impl App {
             preview_path: None,
             preview_due: None,
             preview_proc: None,
+            preview_current: Arc::default(),
             preview: Vec::new(),
+            wrapped: Default::default(),
             preview_loading: false,
             preview_scroll: 0,
             info: String::new(),
@@ -480,6 +613,9 @@ impl App {
             buttons: Vec::new(),
             sort_rect: Rect::default(),
             last_click: None,
+            print: false,
+            chosen: None,
+            editing: None,
             tx,
             rx,
         }
@@ -491,7 +627,7 @@ impl App {
     }
 
     fn selected(&self) -> Option<&FileHit> {
-        self.list.selected().and_then(|i| self.view.get(i)).and_then(|&j| self.files.get(j))
+        self.list.selected().and_then(|i| self.results.row(i))
     }
 
     /// A note in the footer that goes away after MESSAGE_TIME.
@@ -513,30 +649,58 @@ impl App {
         expired
     }
 
-    fn start_search(&mut self) {
-        self.searches.clear(); // kills the previous search
-        self.search_due = None; // e.g. Tab right after typing: this search covers the typing
+    /// Stops the running search, if any: kills its processes and drops what they still send.
+    fn cancel_search(&mut self) {
+        self.searches.clear(); // kills them
         self.walk = None; // an unfinished listing
+        self.search_due = None; // e.g. Tab right after typing: the next search covers the typing
         self.search_id = self.new_id();
-        self.current.store(self.search_id, Ordering::Relaxed);
+        self.current.store(self.search_id, Ordering::Relaxed); // stops `filter_listing`
         self.pending = 0;
-        self.searched = self.query.text.clone();
-        self.files.clear();
-        self.index.clear();
-        self.order.clear();
-        self.view.clear();
-        self.list.select(None);
-        self.touched = false;
+    }
+
+    fn start_search(&mut self) {
+        self.cancel_search();
+        self.searching = (self.query.text.clone(), self.match_args());
+        self.key = self.search_key();
         self.message = None;
         self.search_error = None;
         self.query_error = None;
         self.glob_error = None;
         self.unread.clear();
         self.stopped = false;
-        self.preview_path = None;
-        self.start_preview(); // clears it, as nothing is selected
+        // The old results stay until the first new one arrives (or the search ends empty), so
+        // the list doesn't go blank on every keystroke.
+        self.stale = true;
+        self.spawn_search();
+        if self.pending == 0 {
+            self.clear_results();
+        }
+    }
+
+    /// Replaces the old results with an empty list (see `stale`).
+    fn clear_results(&mut self) {
+        self.stale = false;
+        (self.searched, self.searched_args) = self.searching.clone();
+        self.results = Results::default();
+        self.list.select(None);
+        self.touched = false;
+        // Matches no file, so the preview restarts after the usual wait (for the new query, even
+        // on the same file), showing the old one till then.
+        self.preview_path = Some(String::new());
+    }
+
+    /// Everything the results depend on besides the mode; the cache is keyed by it.
+    fn search_key(&self) -> String {
+        format!("{}\0{}\0{:?}", self.query.text, self.globs.text, (self.all, self.case, self.word, self.fixed))
+    }
+
+    /// Starts the processes (or threads) of a search; `pending` counts them.
+    fn spawn_search(&mut self) {
         let query = self.query.text.clone();
-        if query.is_empty() {
+        // No query but file patterns: list the files they match, in any mode.
+        let browse = query.is_empty();
+        if browse && self.globs.text.trim().is_empty() {
             return;
         }
         // A trailing / limits name search to folders (an escaped \/ is just a slash).
@@ -545,7 +709,8 @@ impl App {
         let name_query = if self.fixed { regex::escape(name_query) } else { name_query.to_string() };
         // Validate the regex once for both modes, so rga's errors are rarely about the query.
         let re = match name_regex(&name_query, self.case, self.word) {
-            Ok(re) => re,
+            _ if browse => None,
+            Ok(re) => Some(re),
             Err(e) => {
                 let msg = e.to_string();
                 let why = msg.lines().last().unwrap_or(&msg);
@@ -555,17 +720,23 @@ impl App {
         };
         let id = self.search_id;
         let mut threads = 0;
-        if self.mode.contents() {
+        if self.mode.contents() && !browse {
             let mut cmd = self.command("rga");
             // Counts only: --json would also print every matching line (gigabytes for `e`).
             cmd.args(["--count-matches", "--null", "--", &query]);
             let job = self.spawn(id, cmd, parse_count);
             self.searches.extend(job);
         }
-        if self.mode.names() {
+        if self.mode.names() || browse {
+            // Browsing lists the files, not the folders they're in.
+            let mut seen = HashSet::new();
+            let mut matches = move |path: &str| match &re {
+                Some(re) => name_matches(re, folders, path, &mut seen),
+                None => vec![found(path.to_string(), 0, false)],
+            };
             let listing = self.listing.as_ref().filter(|(t, _)| t.elapsed() < LISTING_TTL);
             if let Some((_, list)) = listing {
-                self.filter_listing(id, list.clone(), re, folders);
+                self.filter_listing(id, list.clone(), matches);
                 threads += 1;
             } else {
                 // Walk the folder, keeping the listing for the next searches (see `receive`).
@@ -574,10 +745,9 @@ impl App {
                 cmd.arg("--files");
                 let walk = Arc::new(Mutex::new(Vec::new()));
                 let collect = walk.clone();
-                let mut seen = HashSet::new();
                 let job = self.spawn(id, cmd, move |path| {
                     collect.lock().unwrap().push(path.to_string());
-                    name_matches(&re, folders, path, &mut seen)
+                    matches(path)
                 });
                 if job.is_some() {
                     self.walk = Some(walk);
@@ -589,15 +759,14 @@ impl App {
     }
 
     /// Name search over a cached listing, in a thread that stops once a newer search starts.
-    fn filter_listing(&self, id: u64, list: Arc<Vec<String>>, re: Regex, folders: bool) {
+    fn filter_listing(&self, id: u64, list: Arc<Vec<String>>, mut matches: impl FnMut(&str) -> Vec<Msg> + Send + 'static) {
         let (tx, current) = (self.tx.clone(), self.current.clone());
         thread::spawn(move || {
-            let mut seen = HashSet::new();
             for path in list.iter() {
                 if current.load(Ordering::Relaxed) != id {
                     return;
                 }
-                for msg in name_matches(&re, folders, path, &mut seen) {
+                for msg in matches(path) {
                     let _ = tx.send((id, msg));
                 }
             }
@@ -613,7 +782,7 @@ impl App {
         }
         // Case-insensitive, as `*.pdf` should find `SCAN.PDF` too.
         // ponytail: split on spaces, so a pattern can't contain one; `?` stands in for it.
-        cmd.args(self.globs.text.split_whitespace().map(|g| format!("--iglob={g}")));
+        cmd.args(self.globs.text.split_whitespace().map(glob_arg));
         if program == "rga" {
             cmd.args(self.match_args());
         }
@@ -711,6 +880,7 @@ impl App {
         self.preview_due = None;
         self.preview_proc = None;
         self.preview_id = self.new_id();
+        self.preview_current.store(self.preview_id, Ordering::Relaxed);
         self.preview_error = None;
         self.preview.clear();
         self.preview_scroll = 0;
@@ -741,7 +911,7 @@ impl App {
         let mut cmd = Command::new("rga");
         cmd.args(["--json", "-n", "-m", &PREVIEW_MAX_MATCHES.to_string()]);
         if hits > 0 {
-            cmd.args(self.match_args());
+            cmd.args(&self.searched_args);
             cmd.args(["-C", "3", "--", &self.searched]); // hits with context
         } else {
             cmd.args(["-e", "^", "--"]); // name-only match: start of the (extracted) text
@@ -750,9 +920,10 @@ impl App {
         self.preview_proc = self.spawn(id, cmd, parse_preview);
         self.preview_loading = self.preview_proc.is_some();
 
-        let tx = self.tx.clone();
+        let (tx, current) = (self.tx.clone(), self.preview_current.clone());
         thread::spawn(move || {
-            let _ = tx.send((id, Msg::Info(file_info(&path))));
+            let stale = || current.load(Ordering::Relaxed) != id; // stops counting a file left behind
+            let _ = tx.send((id, Msg::Info(file_info(&path, &stale))));
         });
     }
 
@@ -764,6 +935,9 @@ impl App {
                 changed = true;
                 match msg {
                     Msg::Found(hit) => {
+                        if self.stale {
+                            self.clear_results();
+                        }
                         self.add(hit);
                         new_files = true;
                     }
@@ -795,6 +969,10 @@ impl App {
                 }
             }
         }
+        if self.stale && self.pending == 0 {
+            self.clear_results(); // found nothing
+            changed = true;
+        }
         if self.pending == 0
             && let Some(walk) = self.walk.take()
         {
@@ -819,79 +997,36 @@ impl App {
         changed
     }
 
-    /// Adds a result, merging name and content hits for the same file.
     fn add(&mut self, hit: FileHit) {
-        match self.index.get(&hit.path) {
-            Some(&i) => {
-                let f = &mut self.files[i];
-                f.hits = f.hits.max(hit.hits);
-                f.name_match |= hit.name_match;
-            }
-            None => {
-                let i = self.files.len();
-                if self.passes_filter(&hit) {
-                    self.view.push(i); // a new row at the end, until the next sort
-                }
-                self.index.insert(hit.path.clone(), i);
-                self.order.push(i);
-                self.files.push(hit);
-            }
-        }
+        let shown = passes_filter(&self.filter.text, &hit);
+        self.results.add(hit, shown);
     }
 
     /// Applies the sort order. The selection stays on its file if the user moved it, else on top.
     fn sort_files(&mut self) {
         let start = Instant::now();
         let keep = if self.touched { self.selected().map(|f| f.path.clone()) } else { None };
-        let (files, order) = (&self.files, &mut self.order);
-        // Sorts `order` by a comparison of the files, ties broken by path.
-        let mut by = |cmp: fn(&FileHit, &FileHit) -> std::cmp::Ordering| {
-            order.sort_by(|&a, &b| {
-                let (a, b) = (&files[a], &files[b]);
-                cmp(a, b).then_with(|| a.path.cmp(&b.path))
-            })
-        };
-        match self.sort {
-            Sort::Hits => by(|a, b| b.hits.cmp(&a.hits)),
-            Sort::Modified => by(|a, b| b.modified.cmp(&a.modified)),
-            Sort::Size => by(|a, b| b.size.cmp(&a.size)),
-            Sort::Name => order.sort_by_cached_key(|&i| (basename(&files[i].path).to_lowercase(), &files[i].path)),
-            Sort::Path => order.sort_by_cached_key(|&i| (files[i].path.to_lowercase(), &files[i].path)),
-            Sort::Type => order.sort_by_cached_key(|&i| {
-                let f = &files[i];
-                let ext = if f.dir { String::new() } else { extension(&f.path) };
-                (!f.dir, ext, basename(&f.path).to_lowercase(), &f.path)
-            }),
-        }
-        if self.reverse {
-            self.order.reverse();
-        }
-        // ponytail: full re-sort (throttled while streaming); merge sorted batches if that ever matters.
+        self.results.sort(self.sort, self.reverse);
         self.rebuild_view(keep);
         (self.unsorted, self.sorted_at, self.sort_cost) = (false, Instant::now(), start.elapsed());
     }
 
-    fn passes_filter(&self, f: &FileHit) -> bool {
-        self.filter.text.is_empty() || fuzzy_match(&self.filter.text, &f.path)
-    }
-
-    /// Rebuilds the list rows from `files` and the filter. The selection goes to `keep` if that
-    /// file is shown, else to the top.
+    /// Rebuilds the list rows from the results and the filter. The selection goes to `keep` if
+    /// that file is shown, else to the top.
     fn rebuild_view(&mut self, keep: Option<String>) {
-        self.view = self.order.iter().copied().filter(|&i| self.passes_filter(&self.files[i])).collect();
-        let kept = keep.and_then(|p| self.index.get(&p).copied());
-        let at = kept.and_then(|j| self.view.iter().position(|&i| i == j)).unwrap_or(0);
-        self.list.select((!self.view.is_empty()).then_some(at));
+        let filter = &self.filter.text;
+        self.results.filter(|f| passes_filter(filter, f));
+        let at = keep.and_then(|p| self.results.row_of(&p)).unwrap_or(0);
+        self.list.select((self.results.rows().len() > 0).then_some(at));
     }
 
     fn toggle_all(&mut self) {
         self.all = !self.all;
         remember("all", self.all);
-        self.cache = Default::default(); // cached results were found with the other setting
         self.listing = None;
         self.start_search();
         let what = if self.all { "including" } else { "skipping" };
-        self.notify(format!("{what} ignored and hidden files · ctrl-o"));
+        self.notify(format!("{what} ignored and hidden files · ^o a"));
     }
 
     fn cycle_sort(&mut self) {
@@ -910,7 +1045,7 @@ impl App {
 
     fn move_selection(&mut self, down: bool) {
         self.touched = true;
-        let Some(last) = self.view.len().checked_sub(1) else { return };
+        let Some(last) = self.results.rows().len().checked_sub(1) else { return };
         let i = self.list.selected().unwrap_or(0);
         self.list.select(Some(if down { (i + 1).min(last) } else { i.saturating_sub(1) }));
     }
@@ -920,7 +1055,7 @@ impl App {
     fn scroll_list(&mut self, down: bool, n: usize) {
         let height = self.list_inner.height as usize;
         let offset = self.list.offset();
-        let offset = if down { (offset + n).min(self.view.len().saturating_sub(height)) } else { offset.saturating_sub(n) };
+        let offset = if down { (offset + n).min(self.results.rows().len().saturating_sub(height)) } else { offset.saturating_sub(n) };
         *self.list.offset_mut() = offset;
         if let Some(sel) = self.list.selected() {
             let kept = sel.clamp(offset, (offset + height).saturating_sub(1));
@@ -946,36 +1081,31 @@ impl App {
     }
 
     fn set_mode(&mut self, mode: Mode) {
-        if self.pending == 0 && !self.stopped && self.searched == self.query.text && !self.query.text.is_empty() {
+        if self.pending == 0 && !self.stopped && self.key == self.search_key() {
             let selected = self.touched.then(|| self.selected().map(|f| f.path.clone())).flatten();
-            let files = std::mem::take(&mut self.files);
-            self.view.clear();
-            self.cache[self.mode as usize] = Some(Cached { query: self.searched.clone(), files, selected });
+            let files = self.results.take();
+            self.cache[self.mode as usize] = Some(Cached { key: self.key.clone(), query: self.searched.clone(), files, selected });
+            self.clear_results();
         }
         self.mode = mode;
         match self.cache[mode as usize].take() {
-            Some(c) if c.query == self.query.text => self.restore(c),
+            Some(c) if c.key == self.search_key() => self.restore(c),
             _ => self.start_search(),
         }
     }
 
     fn restore(&mut self, c: Cached) {
-        self.searches.clear();
-        self.walk = None;
-        self.search_due = None; // the query is the cached one, nothing left to search
-        self.search_id = self.new_id();
-        self.current.store(self.search_id, Ordering::Relaxed);
-        self.pending = 0;
+        self.cancel_search();
+        self.stale = false;
+        self.key = c.key;
         self.search_error = None;
         self.unread.clear(); // ponytail: not cached with the results; search again to see them
         self.stopped = false;
-        self.searched = c.query;
-        self.files = c.files;
-        self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
-        self.order = (0..self.files.len()).collect();
-        self.view = self.order.clone(); // unfiltered for now, so `selected` finds it
+        self.searching = (c.query, self.match_args()); // the cache key includes the toggles
+        (self.searched, self.searched_args) = self.searching.clone();
+        self.results = Results::new(c.files); // unfiltered for now, so `selected` finds it
         self.touched = c.selected.is_some();
-        self.list.select(c.selected.and_then(|p| self.files.iter().position(|f| f.path == p)));
+        self.list.select(c.selected.and_then(|p| self.results.row_of(&p)));
         self.sort_files(); // the sort order or the filter may have changed meanwhile
         self.preview_path = self.selected().map(|f| f.path.clone());
         self.start_preview();
@@ -983,12 +1113,10 @@ impl App {
 
     /// Ctrl-C while searching: stop, keeping what was found so far.
     fn stop_search(&mut self) {
-        self.searches.clear(); // kills them
-        self.walk = None; // an incomplete listing
-        self.search_due = None;
-        self.search_id = self.new_id(); // drops what they still send
-        self.current.store(self.search_id, Ordering::Relaxed); // stops `filter_listing`
-        self.pending = 0;
+        self.cancel_search();
+        if self.stale {
+            self.clear_results(); // they were for the previous query
+        }
         self.stopped = true;
         self.notify("stopped searching · ctrl-c again quits".into());
     }
@@ -1025,8 +1153,8 @@ impl App {
                 self.rebuild_view(keep);
             }
             Focus::Globs => {
-                self.cache = Default::default(); // found in other files
-                self.listing = None;
+                // Also the walk still running, else it becomes the listing before the search starts.
+                (self.listing, self.walk) = (None, None);
                 self.search_due = Some(Instant::now());
             }
             Focus::Query => self.search_due = Some(Instant::now()),
@@ -1057,19 +1185,18 @@ impl App {
         self.focus = Focus::Query;
     }
 
-    /// Ctrl-Y / Ctrl-D / Ctrl-L (or a click on its pill): match case, whole words, or the
+    /// Ctrl-O c / w / r (or a click on its pill): match case, whole words, or the
     /// query as plain text (rg's -s, -w, -F), or not, and search again.
     fn toggle_match(&mut self, button: Button) {
         let (on, word, yes, no) = match button {
-            Button::Case => (&mut self.case, "case", "matching case · ^y", "ignoring case · ^y"),
-            Button::Word => (&mut self.word, "word", "matching whole words only · ^d", "matching parts of words too · ^d"),
-            Button::Fixed => (&mut self.fixed, "plain", "matching the query as plain text · ^l", "matching the query as a regex · ^l"),
+            Button::Case => (&mut self.case, "case", "matching case · ^o c", "ignoring case · ^o c"),
+            Button::Word => (&mut self.word, "word", "matching whole words only · ^o w", "matching parts of words too · ^o w"),
+            Button::Fixed => (&mut self.fixed, "plain", "matching the query as plain text · ^o r", "matching the query as a regex · ^o r"),
             _ => return,
         };
         *on = !*on;
         remember(word, *on);
         let note = if *on { yes } else { no };
-        self.cache = Default::default(); // cached results were found the other way
         self.start_search();
         self.notify(note.into());
     }
@@ -1078,7 +1205,7 @@ impl App {
     fn jump_to_hit(&mut self, down: bool) {
         let width = self.preview_area.width.saturating_sub(2); // inside the borders
         let rows = self.preview_rows(width as usize);
-        let targets: Vec<_> = (0..rows.len()).filter(|&i| rows[i].1).map(|i| i.saturating_sub(HIT_MARGIN)).collect();
+        let targets: Vec<_> = (0..rows.len()).filter(|&i| rows[i].1.is_some()).map(|i| i.saturating_sub(HIT_MARGIN)).collect();
         let now = self.preview_scroll as usize;
         let target = if down {
             targets.into_iter().find(|&t| t > now)
@@ -1093,6 +1220,10 @@ impl App {
     fn open_selected(&mut self) {
         let Some(f) = self.selected() else { return };
         let path = f.path.clone();
+        if self.print {
+            self.chosen = Some(path);
+            return;
+        }
         let target = obsidian_url(Path::new(&path)).unwrap_or_else(|| as_arg(&path));
         let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         let spawned = Command::new(opener)
@@ -1109,6 +1240,20 @@ impl App {
             }
             Err(e) => self.error(format!("failed to run {opener}: {e}")),
         }
+    }
+
+    /// Ctrl-V: open the selected file in the editor, at the hit line the preview counts as
+    /// current (its border's "3/9"). The main loop runs it, as it needs the terminal.
+    fn edit_selected(&mut self) {
+        let Some(path) = self.selected().map(|f| f.path.clone()) else { return };
+        // Only once this file's preview has started: before that it shows the last one.
+        let ours = self.preview_due.is_none() && self.preview_path.as_ref() == Some(&path);
+        let width = self.preview_area.width.saturating_sub(2) as usize;
+        let rows: &[_] = if ours { self.preview_rows(width) } else { &[] };
+        let hits: Vec<(usize, u64)> = rows.iter().enumerate().filter_map(|(i, r)| Some((i, r.1?))).collect();
+        let rows: Vec<usize> = hits.iter().map(|h| h.0).collect();
+        let line = hits.get(current_hit(&rows, self.preview_scroll as usize)).map(|h| h.1);
+        self.editing = Some((path, line));
     }
 
     /// Returns true to quit.
@@ -1134,6 +1279,22 @@ impl App {
             }
             return false;
         }
+        if self.choosing {
+            // Ctrl-O's menu: a letter picks a toggle; Esc or Ctrl-O again closes it, and so does
+            // any other key, which then does what it always does.
+            self.choosing = false;
+            let plain = !ctrl && !alt;
+            match key.code {
+                KeyCode::Char('c' | 'C') if plain => self.toggle_match(Button::Case),
+                KeyCode::Char('w' | 'W') if plain => self.toggle_match(Button::Word),
+                KeyCode::Char('r' | 'R') if plain => self.toggle_match(Button::Fixed),
+                KeyCode::Char('a' | 'A') if plain => self.toggle_all(),
+                KeyCode::Esc => {}
+                KeyCode::Char('o') if ctrl => {}
+                _ => return self.handle_key(key),
+            }
+            return false;
+        }
         match key.code {
             KeyCode::Esc if self.focus != Focus::Query => self.clear_field(),
             KeyCode::Esc => return true,
@@ -1141,6 +1302,7 @@ impl App {
             KeyCode::Char('c') if ctrl => return true,
             KeyCode::Char('x') if ctrl => self.toggle_unread(),
             KeyCode::Enter => self.open_selected(),
+            KeyCode::Char('v') if ctrl => self.edit_selected(),
             KeyCode::Down if alt => self.scroll_list(true, 1),
             KeyCode::Up if alt => self.scroll_list(false, 1),
             KeyCode::Down if shift => self.jump_to_hit(true),
@@ -1158,10 +1320,10 @@ impl App {
                 self.notify(format!("theme: {name} · ctrl-t for next"));
             }
             KeyCode::Char('s') if ctrl => self.cycle_sort(),
-            KeyCode::Char('o') if ctrl => self.toggle_all(),
-            KeyCode::Char('l') if ctrl => self.toggle_match(Button::Fixed),
-            KeyCode::Char('y') if ctrl => self.toggle_match(Button::Case),
-            KeyCode::Char('d') if ctrl => self.toggle_match(Button::Word),
+            KeyCode::Char('o') if ctrl => self.choosing = true,
+            KeyCode::Char('l') if ctrl => self.redraw = true,
+            // Like fzf and the shell: Ctrl-D on an empty query quits, else it deletes forward.
+            KeyCode::Char('d') if ctrl && self.focus == Focus::Query && self.query.text.is_empty() => return true,
             KeyCode::Char('f') if ctrl => self.toggle_focus(Focus::Filter),
             KeyCode::Char('g') if ctrl => self.toggle_focus(Focus::Globs),
             KeyCode::Char('r') if ctrl => {
@@ -1183,6 +1345,9 @@ impl App {
 
     fn handle_mouse(&mut self, m: MouseEvent) {
         let pos = Position::new(m.column, m.row);
+        if let MouseEventKind::Down(_) = m.kind {
+            self.choosing = false; // a click on a pill still toggles it
+        }
         if self.show_unread {
             match m.kind {
                 MouseEventKind::ScrollDown => self.unread_scroll = self.unread_scroll.saturating_add(3),
@@ -1211,7 +1376,7 @@ impl App {
                     self.toggle_unread();
                 } else if self.list_inner.contains(pos) {
                     let i = self.list.offset() + (m.row - self.list_inner.y) as usize;
-                    if i < self.view.len() {
+                    if i < self.results.rows().len() {
                         self.list.select(Some(i));
                         self.touched = true;
                         let path = self.selected().map(|f| f.path.clone()).unwrap_or_default();
@@ -1318,18 +1483,21 @@ impl App {
         }
     }
 
-    /// The search bar's menu: modes, the case, whole-word, regex and all-files toggles, each with
-    /// its key hint. Higher levels are narrower: 1 drops the hints but `tab`, 2 drops that too, 3 shortens "all files",
-    /// 4 hides the case and whole-word toggles while they're off.
+    /// The search bar's menu: modes, then the case, whole-word, regex and all-files toggles.
+    /// Higher levels are narrower: 1 drops the `^o` hint, 2 the `tab` hint too, 3 shortens
+    /// "all files", 4 hides the case and whole-word toggles while they're off. While Ctrl-O's menu
+    /// is open, each toggle shows its letter, at any level, and from level 2 on the modes go instead.
     fn search_menu(&self, level: usize) -> Vec<(Span<'static>, Option<Button>)> {
         let t = THEMES[self.theme];
         let pill = |text: String, lit: bool| if lit { text.fg(INK).bg(t.accent).bold() } else { text.fg(t.secondary) };
         let key = |k: &'static str| (k.fg(t.accent).bold(), None);
         let gap = |n: usize| (" ".repeat(n).into(), None);
         let mut menu = Vec::new();
-        for m in MODES {
-            menu.push((pill(format!(" {} ", m.label()), m == self.mode), Some(Button::Mode(m))));
-            menu.push(gap(1));
+        if !(self.choosing && level >= 2) {
+            for m in MODES {
+                menu.push((pill(format!(" {} ", m.label()), m == self.mode), Some(Button::Mode(m))));
+                menu.push(gap(1));
+            }
         }
         if level < 2 {
             menu.extend([(" ⇆ ".fg(t.muted), None), key("tab"), gap(3)]);
@@ -1338,23 +1506,23 @@ impl App {
         }
         // As in editors' search boxes: match case, whole words, regex (lit while it is one, the
         // default).
-        let toggles = [(" Aa ", self.case, Button::Case, "^y"), (" ab ", self.word, Button::Word, "^d"), (" .* ", !self.fixed, Button::Fixed, "^l")];
-        for (i, (label, lit, button, k)) in toggles.into_iter().enumerate() {
-            if level == 4 && !lit && button != Button::Fixed {
+        let toggles = [(" Aa ", self.case, Button::Case, "c"), (" ab ", self.word, Button::Word, "w"), (" .* ", !self.fixed, Button::Fixed, "r")];
+        for (label, lit, button, k) in toggles {
+            if level == 4 && !lit && button != Button::Fixed && !self.choosing {
                 continue; // off, as by default
             }
             let label = pill(label.into(), lit);
             menu.push((if button == Button::Word { label.underlined() } else { label }, Some(button)));
-            menu.extend(match (level, i) {
-                (0, 2) => vec![gap(1), key(k), gap(3)],
-                (0, _) => vec![gap(1), key(k), gap(2)],
-                (_, 2) => vec![gap(2)],
-                _ => vec![gap(1)],
-            });
+            if self.choosing {
+                menu.extend([gap(1), key(k)]);
+            }
+            menu.push(gap(if self.choosing || button == Button::Fixed { 2 } else { 1 }));
         }
         let (mark, what) = (if self.all { '✓' } else { '○' }, if level < 3 { "all files" } else { "all" });
         menu.push((pill(format!(" {mark} {what} "), self.all), Some(Button::All)));
-        if level == 0 {
+        if self.choosing {
+            menu.extend([gap(1), key("a")]);
+        } else if level == 0 {
             menu.extend([gap(1), key("^o")]);
         }
         menu
@@ -1362,7 +1530,7 @@ impl App {
 
     fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
-        let (n, shown) = (self.files.len(), self.view.len());
+        let (n, shown) = (self.results.files().len(), self.results.rows().len());
         let count = if self.filter.text.is_empty() { String::new() } else { format!("{shown} of ") };
         let mut title = vec![pill(&format!("{count}{n} result{}", if n == 1 { "" } else { "s" }), t.title_fg, t.title)];
         if self.pending > 0 {
@@ -1394,7 +1562,7 @@ impl App {
             .title_bottom(filter);
         self.list_inner = block.inner(area);
 
-        if self.query.text.is_empty() {
+        if self.query.text.is_empty() && self.globs.text.trim().is_empty() {
             let hint = vec![
                 Line::raw(""),
                 Line::from(vec![" Start typing to search".fg(t.secondary)]),
@@ -1402,6 +1570,9 @@ impl App {
                 Line::raw(""),
                 Line::from(vec![" End with ".fg(t.muted), "/".fg(t.accent).bold(), " to find folders".fg(t.muted)]),
                 Line::from(vec![" by name, e.g. ".fg(t.muted), "plan/".fg(t.accent).bold()]),
+                Line::raw(""),
+                Line::from(vec![" Or press ".fg(t.muted), "^g".fg(t.accent).bold(), " and type ".fg(t.muted), ".pdf".fg(t.accent).bold()]),
+                Line::from(vec![" to list all PDFs.".fg(t.muted)]),
             ];
             frame.render_widget(Paragraph::new(hint).block(block), area);
         } else if let Some(lines) = self.empty_list_note() {
@@ -1418,7 +1589,7 @@ impl App {
     fn empty_list_note(&self) -> Option<Vec<Line<'static>>> {
         let t = THEMES[self.theme];
         let key = |k: &'static str| k.fg(t.accent).bold();
-        let bad = self.query_error.as_ref().map(|e| ("regex", e, "^l", " searches for it as plain text."));
+        let bad = self.query_error.as_ref().map(|e| ("regex", e, "^o r", " searches for it as plain text."));
         let bad = bad.or(self.glob_error.as_ref().map(|e| ("file pattern", e, "^g", " edits the file patterns.")));
         if let Some((what, why, k, fix)) = bad {
             return Some(vec![
@@ -1429,32 +1600,33 @@ impl App {
                 Line::from(vec![" ".into(), key(k), fix.fg(t.muted)]),
             ]);
         }
-        if !self.view.is_empty() || self.pending > 0 || self.searched != self.query.text {
+        if self.results.rows().len() > 0 || self.pending > 0 || self.search_due.is_some() || self.searched != self.query.text {
             return None;
         }
-        if !self.files.is_empty() {
+        if !self.results.files().is_empty() {
             return Some(vec![Line::raw(""), " Nothing passes the filter.".fg(t.secondary).into()]);
         }
         if self.stopped {
             return Some(vec![Line::raw(""), " Stopped before anything was found.".fg(t.secondary).into()]);
         }
         let mut lines = vec![Line::raw(""), " No matches.".fg(t.secondary).into(), Line::raw("")];
-        if self.case {
-            lines.push(Line::from(vec![" ".into(), key("^y"), " ignores case.".fg(t.muted)]));
+        let query = !self.query.text.is_empty(); // else it lists files by pattern alone
+        if self.case && query {
+            lines.push(Line::from(vec![" ".into(), key("^o c"), " ignores case.".fg(t.muted)]));
         }
-        if self.word {
-            lines.push(Line::from(vec![" ".into(), key("^d"), " also finds parts of words.".fg(t.muted)]));
+        if self.word && query {
+            lines.push(Line::from(vec![" ".into(), key("^o w"), " also finds parts of words.".fg(t.muted)]));
         }
         let globs = self.globs.text.split_whitespace().collect::<Vec<_>>().join(" ");
         if !globs.is_empty() {
             lines.push(Line::from(vec![" ".into(), key("^g"), " limits the search to ".fg(t.muted), globs.fg(t.secondary).bold(), ".".fg(t.muted)]));
         }
-        if self.mode != Mode::Both {
+        if self.mode != Mode::Both && query {
             let next = format!(" switches to {}.", self.mode.cycle(1).label());
             lines.push(Line::from(vec![" ".into(), key("tab"), next.fg(t.muted)]));
         }
         if !self.all {
-            lines.push(Line::from(vec![" ".into(), key("^o"), " also searches ignored and hidden files.".fg(t.muted)]));
+            lines.push(Line::from(vec![" ".into(), key("^o a"), " also searches ignored and hidden files.".fg(t.muted)]));
         }
         Some(lines)
     }
@@ -1496,7 +1668,7 @@ impl App {
     /// The result rows of the list, inside `block`.
     fn draw_rows(&mut self, frame: &mut Frame, block: Block, area: Rect) {
         let t = THEMES[self.theme];
-        let shown = self.view.len();
+        let shown = self.results.rows().len();
 
         // Sorting by size or date shows them in a column, instead of the hit counts; either goes
         // when it would leave the path less than 16 cells.
@@ -1505,7 +1677,8 @@ impl App {
             Sort::Size => 9,      // "1023.9 KB"
             Sort::Modified => 12, // "Nov 29 14:05"
             // Hit counts: at least 4 wide, wider if a count needs it (keeps the rows aligned).
-            _ if self.mode.contents() => self.files.iter().map(|f| f.hits).max().unwrap_or(0).to_string().len().max(4),
+            // (None while listing files by pattern alone.)
+            _ if self.mode.contents() && !self.searched.is_empty() => self.results.files().iter().map(|f| f.hits).max().unwrap_or(0).to_string().len().max(4),
             _ => 0,
         };
         let column = if room >= column + 1 + 16 { column } else { 0 };
@@ -1520,7 +1693,7 @@ impl App {
         }
         let offset = offset.min(shown.saturating_sub(height));
         let end = (offset + height).min(shown);
-        let items = self.view[offset..end].iter().map(|&j| &self.files[j]).zip(offset..).map(|(f, i)| {
+        let items = self.results.rows().skip(offset).take(end - offset).zip(offset..).map(|(f, i)| {
             let (dir, base) = f.path.split_at(f.path.len() - basename(&f.path).len());
             // The selected row is all in the title pill's text color, which suits its
             // background (the same in the terminal theme), whatever the palette.
@@ -1565,16 +1738,22 @@ impl App {
     }
 
     /// The preview as rows `width` cells wide (wrapped lines go on below the text, not the line
-    /// numbers), each with whether it starts a hit line (for Shift-↓/↑).
-    fn preview_rows(&self, width: usize) -> Vec<(Line<'static>, bool)> {
+    /// numbers), the first row of each hit line with its number (for Shift-↓/↑ and Ctrl-V).
+    /// Wrapped once and extended as lines arrive (`preview` only grows until the next preview):
+    /// 2,000 long lines took 120 ms to wrap, on every draw.
+    fn preview_rows(&mut self, width: usize) -> &[Row] {
+        let key = (self.preview_id, width, self.theme);
+        if self.wrapped.0 != key || self.wrapped.1 > self.preview.len() {
+            self.wrapped = (key, 0, Vec::new());
+        }
         let t = THEMES[self.theme];
-        let mut lines = Vec::with_capacity(self.preview.len());
-        let mut last = None;
-        for l in &self.preview {
+        let (_, done, lines) = &mut self.wrapped;
+        let mut last = done.checked_sub(1).and_then(|i| self.preview[i].number);
+        for l in &self.preview[*done..] {
             if let (Some(prev), Some(n)) = (last, l.number)
                 && n > prev + 1
             {
-                lines.push((Line::from("   ┈┈┈".fg(t.border)), false));
+                lines.push((Line::from("   ┈┈┈".fg(t.border)), None));
             }
             last = l.number;
             let num = format!("{:>5}  ", l.number.map_or(String::new(), |n| n.to_string()));
@@ -1589,27 +1768,28 @@ impl App {
                 }
             }
             spans.push(Span::raw(l.text.get(pos..).unwrap_or("")));
-            let hit = !l.hits.is_empty();
-            lines.extend(wrap(&Line::from(spans), width, gutter).into_iter().enumerate().map(|(i, row)| (row, hit && i == 0)));
+            let hit = if l.hits.is_empty() { None } else { l.number };
+            lines.extend(wrap(&Line::from(spans), width, gutter).into_iter().enumerate().map(|(i, row)| (row, hit.filter(|_| i == 0))));
         }
-        lines
+        *done = self.preview.len();
+        &self.wrapped.2
     }
 
     fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
-        let width = area.width.saturating_sub(2) as usize;
+        let (width, height) = (area.width.saturating_sub(2) as usize, area.height.saturating_sub(2) as usize);
+        let scroll = self.preview_scroll as usize;
         let rows = self.preview_rows(width);
-        let hit_rows: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1).collect();
-        let mut lines: Vec<Line> = rows.into_iter().map(|(line, _)| line).collect();
+        let hit_rows: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1.is_some()).collect();
+        let scroll = scroll.min(rows.len().saturating_sub(height)); // not past the end
+        // Only the rows on screen: drawing them all took as long as wrapping them.
+        let mut lines: Vec<Line> = rows[scroll..(scroll + height).min(rows.len())].iter().map(|r| r.0.clone()).collect();
         if lines.is_empty() && !self.preview_loading && self.selected().is_some() {
             lines = wrap(&match &self.preview_error {
                 Some(e) => Line::from(e.as_str().fg(RED)),
                 None => Line::from("no text preview".fg(t.secondary).italic()),
             }, width, 0);
         }
-        // Not past the end.
-        let max = lines.len().saturating_sub(area.height.saturating_sub(2) as usize);
-        let scroll = self.preview_scroll.min(max.try_into().unwrap_or(u16::MAX));
         let name = self.selected().map_or("preview", |f| basename(&f.path));
         let mut block = panel(if self.dragging { t.accent } else { t.border }).title(pill(name, t.title_fg, t.title));
         if self.preview_loading {
@@ -1618,9 +1798,7 @@ impl App {
             // "12 hits · 3/9": rga's count, then which hit line is near the top (the one
             // Shift-↓/↑ last jumped to) of the hit lines shown, or that rga stopped at the cap.
             let n = hit_rows.len();
-            // At the top that's the first, even with more hit lines in the margin above it.
-            let reached = hit_rows.iter().filter(|&&i| i.saturating_sub(HIT_MARGIN) <= scroll as usize).count();
-            let at = if scroll == 0 { 1 } else { reached.max(1) };
+            let at = current_hit(&hit_rows, scroll) + 1;
             let place = if n >= PREVIEW_MAX_MATCHES { format!("first {n} lines") } else { format!("{at}/{n}") };
             let count = format!("{hits} hit{}", if hits == 1 { "" } else { "s" });
             let full = Line::from(vec![format!(" {count}").fg(t.count).bold(), " · ".fg(t.muted), place.fg(t.secondary), " ".into()]);
@@ -1632,8 +1810,8 @@ impl App {
                 block = block.title(l.right_aligned());
             }
         }
-        frame.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), area);
-        self.preview_scroll = scroll;
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        self.preview_scroll = scroll as u16; // at most what it was
     }
 
     /// The files the search couldn't read, each with why, over the middle of `area`.
@@ -1662,11 +1840,18 @@ impl App {
     /// Returns where the message went, if there's one.
     fn draw_footer(&self, frame: &mut Frame, area: Rect) -> Rect {
         let t = THEMES[self.theme];
-        // Key hints, or the latest message, on the right.
-        let right = match &self.message {
+        // Key hints, or the latest message, on the right; Ctrl-O's menu goes over the message.
+        let message = self.message.as_ref().filter(|_| !self.choosing);
+        let right = match message {
             Some((text, color, _)) => Line::from(pill(text, INK, *color)),
             None => {
-                let keys = [("⏎", "open"), ("⇧↑↓", "next hit"), ("⇧←→", "resize"), ("pgup/dn", "scroll"), ("^t", "theme"), ("esc", if self.focus == Focus::Query { "quit" } else { "clear" })];
+                let open = if self.print { "choose" } else { "open" };
+                let esc = if self.focus == Focus::Query { "quit" } else { "clear" };
+                let keys = if self.choosing {
+                    vec![("c", "match case"), ("w", "whole words"), ("r", "regex"), ("a", "all files"), ("esc", "cancel")]
+                } else {
+                    vec![("⏎", open), ("^v", "editor"), ("^g", "files"), ("^f", "filter"), ("⇧↑↓", "next hit"), ("esc", esc)]
+                };
                 let mut spans = Vec::new();
                 for (i, (key, what)) in keys.into_iter().enumerate() {
                     if i > 0 {
@@ -1691,7 +1876,7 @@ impl App {
         }
         let core = Line::from(info.clone()).width();
         let room = area.width as usize;
-        let right_w = if self.message.is_some() || core + 2 + right.width() <= room { right.width() } else { 0 };
+        let right_w = if message.is_some() || core + 2 + right.width() <= room { right.width() } else { 0 };
         let [info_area, right_area] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(right_w as u16)])
                 .spacing(2)
@@ -1703,8 +1888,17 @@ impl App {
             info.push(format!("  {}", f.path).fg(t.muted));
         }
         frame.render_widget(Line::from(info), info_area);
-        if self.message.is_some() { right_area } else { Rect::default() }
+        if message.is_some() { right_area } else { Rect::default() }
     }
+}
+
+/// Which of the preview's hit rows is current at `scroll` (0-based): the last one scrolled to
+/// (as Shift-↓/↑ leave it), the first at the top, even with more hit lines in the margin there.
+fn current_hit(hit_rows: &[usize], scroll: usize) -> usize {
+    if scroll == 0 {
+        return 0;
+    }
+    hit_rows.iter().filter(|&&i| i.saturating_sub(HIT_MARGIN) <= scroll).count().saturating_sub(1)
 }
 
 /// A one-line text field (the query, the list filter). `cursor` is a byte offset that always
@@ -1765,6 +1959,7 @@ impl Input {
             KeyCode::Char('b') if alt => self.cursor = word_start,
             KeyCode::Char('f') if alt => self.cursor = word_end,
             KeyCode::Char('d') if alt => self.delete_range(at, word_end),
+            KeyCode::Char('d') if ctrl => self.delete_range(at, at + self.next_char()),
             // Ctrl-H is what Linux terminals send for Ctrl+Backspace.
             KeyCode::Char('w' | 'h') if ctrl => self.delete_range(word_start, at),
             KeyCode::Char('u') if ctrl => self.delete_range(0, at),
@@ -1883,8 +2078,12 @@ fn wrap(line: &Line, width: usize, indent: usize) -> Vec<Line<'static>> {
     rows
 }
 
+fn passes_filter(filter: &str, f: &FileHit) -> bool {
+    filter.is_empty() || fuzzy_match(filter, &f.path)
+}
+
 /// fzf-style filter: each space-separated term of `filter` appears in `path` in order, not
-/// necessarily together ("rdmp" finds ROADMAP.md). Smart case, like the query.
+/// necessarily together ("rdmp" finds ROADMAP.md). Smart case: a capital letter makes it match case.
 fn fuzzy_match(filter: &str, path: &str) -> bool {
     let fold = !filter.chars().any(char::is_uppercase);
     // ASCII fast path: Unicode lowercasing made this 4x slower (55 ms per keystroke at 200k).
@@ -1968,6 +2167,14 @@ fn name_matches(re: &Regex, folders_only: bool, path: &str, seen: &mut HashSet<S
         out.push(found(path.to_string(), 0, true));
     }
     out
+}
+
+/// A file pattern as rg's `--iglob`. A bare extension (`.pdf`, `!.log`) means every file with
+/// it: as a glob it would only match a file named just `.pdf`.
+fn glob_arg(glob: &str) -> String {
+    let (not, pattern) = glob.strip_prefix('!').map_or(("", glob), |p| ("!", p));
+    let ext = pattern.starts_with('.') && !pattern.contains(['/', '*', '?', '[', '{']);
+    format!("--iglob={not}{}{pattern}", if ext { "*" } else { "" })
 }
 
 /// How rg starts its message about a file pattern it can't parse.
@@ -2197,15 +2404,16 @@ fn badge(f: &FileHit) -> Span<'static> {
 }
 
 /// "2.3 MB · 14 pages" / "4.1 KB · 120 lines" / "1.0 MB".
-fn file_info(path: &str) -> String {
+fn file_info(path: &str, stale: &dyn Fn() -> bool) -> String {
     let Ok(meta) = fs::metadata(path) else { return String::new() };
-    match length(path, meta.len()) {
+    match length(path, meta.len(), stale) {
         Some(len) => format!("{} · {len}", human_size(meta.len())),
         None => human_size(meta.len()),
     }
 }
 
-fn length(path: &str, size: u64) -> Option<String> {
+/// `stale`: the preview moved on, so stop counting.
+fn length(path: &str, size: u64, stale: &dyn Fn() -> bool) -> Option<String> {
     if extension(path) == "pdf" {
         let out = Command::new("pdfinfo").arg(as_arg(path)).stderr(Stdio::null()).output().ok()?;
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2219,6 +2427,9 @@ fn length(path: &str, size: u64) -> Option<String> {
     let mut file = BufReader::with_capacity(64 << 10, fs::File::open(path).ok()?);
     let (mut lines, mut last, mut first) = (0, b'\n', true);
     loop {
+        if stale() {
+            return None;
+        }
         let chunk = file.fill_buf().ok()?;
         if chunk.is_empty() {
             break;
@@ -2335,7 +2546,8 @@ fn parse_sort(saved: &str) -> Option<(Sort, bool)> {
     Some((sort, words.next() == Some("reverse")))
 }
 
-/// Spells options out one per word: `--sort=size` → `--sort size`, `-nr` → `-n -r`.
+/// Spells options out one per word: `--sort=size` → `--sort size`, `-nr` → `-n -r`,
+/// `-g*.pdf` → `-g *.pdf` (the rest of a word after `-g` is its value).
 /// Everything after `--` stays as it is.
 fn split_flags(args: impl IntoIterator<Item = String>) -> Vec<String> {
     let (mut out, mut args) = (Vec::new(), args.into_iter());
@@ -2347,7 +2559,15 @@ fn split_flags(args: impl IntoIterator<Item = String>) -> Vec<String> {
             }
             Some((key, value)) if key.starts_with("--") => out.extend([key.to_string(), value.to_string()]),
             _ if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 => {
-                out.extend(arg[1..].chars().map(|c| format!("-{c}")))
+                let (flags, value) = match arg[1..].split_once('g') {
+                    Some((flags, value)) => (flags, Some(value)),
+                    None => (&arg[1..], None),
+                };
+                out.extend(flags.chars().map(|c| format!("-{c}")));
+                if let Some(value) = value {
+                    out.push("-g".into());
+                    out.extend((!value.is_empty()).then(|| value.to_string()));
+                }
             }
             _ => out.push(arg),
         }
@@ -2462,7 +2682,64 @@ fn handle_quit_signals() {
     }
 }
 
-fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+/// The UI goes to the terminal itself, not stdout, which may be piped: `vim "$(grepvine)"`.
+type Tty = Terminal<CrosstermBackend<fs::File>>;
+
+fn open_tty() -> io::Result<fs::File> {
+    fs::OpenOptions::new().read(true).write(true).open("/dev/tty")
+}
+
+fn enter_tui(tty: &mut impl io::Write) -> io::Result<()> {
+    enable_raw_mode()?;
+    execute!(tty, EnterAlternateScreen, ClearScreen(ClearType::All), EnableMouseCapture, EnableBracketedPaste)
+}
+
+fn leave_tui() {
+    let _ = disable_raw_mode();
+    if let Ok(mut tty) = open_tty() {
+        let _ = execute!(tty, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, Show);
+    }
+}
+
+/// What to pass `editor` to open `path` at `line`: `FILE:LINE` for the editors that take that,
+/// else `+LINE FILE`, which vi, vim, nano, emacs, micro and kakoune understand.
+// ponytail: an editor missing here gets `+LINE`; add it to its arm.
+fn editor_args(editor: &str, path: &str, line: Option<u64>) -> Vec<String> {
+    let path = as_arg(path);
+    let Some(n) = line else { return vec![path] };
+    match editor.split_whitespace().next().map_or("", basename) {
+        "fresh" | "hx" | "helix" | "subl" | "zed" => vec![format!("{path}:{n}")],
+        "code" | "codium" | "cursor" => vec!["-g".into(), format!("{path}:{n}")],
+        _ => vec![format!("+{n}"), path],
+    }
+}
+
+/// Ctrl-V: runs $VISUAL or $EDITOR (else vi) on `path`, at `line`. The TUI steps aside meanwhile.
+fn run_editor(terminal: &mut Tty, path: &str, line: Option<u64>) -> io::Result<String> {
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.trim().is_empty());
+    let editor = var("VISUAL").or_else(|| var("EDITOR")).unwrap_or_else(|| "vi".into());
+    leave_tui();
+    // Through sh, as $EDITOR may carry options ("code -w").
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$@\""))
+        .arg("sh")
+        .args(editor_args(&editor, path, line))
+        .stdin(open_tty()?)
+        .stdout(open_tty()?)
+        .status();
+    // A new Terminal draws everything (`Terminal::clear` would ask the terminal where the cursor is).
+    let mut tty = open_tty()?;
+    enter_tui(&mut tty)?;
+    *terminal = Terminal::new(CrosstermBackend::new(tty))?;
+    Ok(match status {
+        Ok(s) if s.success() => String::new(),
+        Ok(s) => format!("{editor} exited with {}", s.code().map_or("a signal".into(), |c| c.to_string())),
+        Err(e) => format!("failed to run {editor}: {e}"),
+    })
+}
+
+fn run(terminal: &mut Tty, app: &mut App) -> io::Result<()> {
     // Draw only when something changed: an idle redraw every 30 ms costs CPU and tty traffic.
     let mut dirty = true;
     loop {
@@ -2516,6 +2793,23 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 Event::Paste(text) => app.paste(&text),
                 _ => {}
             }
+            if app.chosen.is_some() {
+                return Ok(());
+            }
+            if std::mem::take(&mut app.redraw) {
+                // A new Terminal draws every cell (see `run_editor`), after clearing what another
+                // program may have written over the screen.
+                let mut tty = open_tty()?;
+                execute!(tty, ClearScreen(ClearType::All))?;
+                *terminal = Terminal::new(CrosstermBackend::new(tty))?;
+            }
+            if let Some((path, line)) = app.editing.take() {
+                let error = run_editor(terminal, &path, line)?;
+                if !error.is_empty() {
+                    app.error(error);
+                }
+                break; // events read meanwhile were meant for the editor
+            }
         }
 
         if app.search_due.is_some_and(|t| t.elapsed() >= SEARCH_DEBOUNCE) {
@@ -2561,726 +2855,28 @@ fn main() -> io::Result<()> {
     app.globs = Input::new(args.globs);
     handle_quit_signals();
     app.start_search();
-    let mut terminal = ratatui::init();
-    // ratatui's panic hook restores the terminal but doesn't know about mouse and paste.
+    app.print = !io::stdout().is_terminal();
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+        leave_tui();
         hook(info);
     }));
-    // Through `and_then`, so the terminal is restored even if this fails.
-    let result = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste).and_then(|_| run(&mut terminal, &mut app));
-    let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
-    ratatui::restore();
-    result // dropping `app` kills any running rga
+    // Through `and_then`, so the terminal is restored even if a step fails.
+    let mut tty = open_tty()?;
+    let result = enter_tui(&mut tty)
+        .and_then(|_| Terminal::new(CrosstermBackend::new(tty)))
+        .and_then(|mut terminal| run(&mut terminal, &mut app));
+    leave_tui();
+    let (chosen, print) = (app.chosen.take(), app.print);
+    drop(app); // kills any running rga (process::exit below wouldn't)
+    result?;
+    match chosen {
+        Some(path) => println!("{path}"),
+        None if print => std::process::exit(130), // nothing chosen, like fzf: `f=$(grepvine) && vim "$f"`
+        None => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Held by tests that run child processes: the quit-signal test kills every registered group.
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    #[test]
-    fn parses_match_counts() {
-        assert!(matches!(parse_count("sub/a b:c.txt\x002"), Some(Msg::Found(f)) if f.path == "sub/a b:c.txt" && f.hits == 2));
-        assert!(parse_count("no count").is_none());
-    }
-
-    #[test]
-    fn flags_are_spelled_out() {
-        let split = |args: &[&str]| split_flags(args.iter().map(|s| s.to_string())).join(" ");
-        assert_eq!(split(&["--sort=size", "-nr", "x=1", "-a"]), "--sort size -n -r x=1 -a");
-        assert_eq!(split(&["--", "-nr", "--a=b"]), "-- -nr --a=b");
-    }
-
-    #[test]
-    fn name_search_reuses_the_listing() {
-        let _serial = serial();
-        let wait = |app: &mut App| {
-            let start = Instant::now();
-            while app.pending > 0 && start.elapsed() < Duration::from_secs(10) {
-                app.receive();
-            }
-        };
-        let mut app = App::new("main".into(), Mode::Names);
-        app.start_search(); // walks the folder (this repository)
-        wait(&mut app);
-        assert!(app.files.iter().any(|f| f.path == "src/main.rs"));
-        assert!(app.listing.is_some());
-        app.query = Input::new("cargo".into());
-        app.start_search();
-        assert!(app.searches.is_empty() && app.pending == 1); // no rg this time
-        wait(&mut app);
-        assert!(app.files.iter().any(|f| f.path == "Cargo.toml"));
-        app.query = Input::new("x".into());
-        app.start_search();
-        app.query = Input::new("y".into());
-        app.start_search(); // the "x" thread stops; its messages are dropped anyway
-        wait(&mut app);
-        app.toggle_all(); // other files: walk again
-        assert!(app.listing.is_none() && app.walk.is_some());
-    }
-
-    #[test]
-    fn parses_preview_lines() {
-        let m = r#"{"type":"match","data":{"path":{"text":"c.txt"},"lines":{"text":"l6 hello\tx\n"},"line_number":6,"absolute_offset":21,"submatches":[{"match":{"text":"hello"},"start":3,"end":8}]}}"#;
-        let Some(Msg::Preview(l)) = parse_preview(m) else { panic!("no preview line") };
-        assert_eq!((l.number, l.text.as_str(), l.hits), (Some(6), "l6 hello    x", vec![(3, 8)])); // tab to col 12
-        assert_eq!(line_text(b"a\tb\xc3\xbc\tc").0, "a   bü  c"); // stops count columns, not bytes
-        let empty = r#"{"type":"match","data":{"path":{"text":"c.txt"},"lines":{"text":"l1\n"},"line_number":1,"absolute_offset":0,"submatches":[{"match":{"text":""},"start":0,"end":0}]}}"#;
-        let Some(Msg::Preview(l)) = parse_preview(empty) else { panic!("no preview line") };
-        assert!(l.hits.is_empty());
-        // Latin-1 "café hello latin1\n", as rga sends lines that aren't UTF-8.
-        let latin1 = r#"{"type":"match","data":{"path":{"text":"l1.txt"},"lines":{"bytes":"Y2Fm6SBoZWxsbyBsYXRpbjEK"},"line_number":2,"absolute_offset":0,"submatches":[{"match":{"text":"latin1"},"start":11,"end":17}]}}"#;
-        let Some(Msg::Preview(l)) = parse_preview(latin1) else { panic!("no preview line") };
-        assert_eq!(l.text, "café hello latin1");
-        assert_eq!(&l.text[l.hits[0].0..l.hits[0].1], "latin1");
-        assert_eq!(base64_decode("aGk=").unwrap(), b"hi");
-    }
-
-    #[test]
-    fn long_preview_lines_are_cut_around_the_first_hit() {
-        let short = ("short".to_string(), vec![(0, 5)]);
-        assert_eq!(clip_line(short.0.clone(), short.1.clone()), short);
-        // A hit deep inside a long line of multibyte chars, and one too far after it.
-        let text = format!("{}needle{}needle", "ü".repeat(10_000), "ü".repeat(10_000));
-        let (a, b) = (20_000, 40_006);
-        let (clipped, hits) = clip_line(text.clone(), vec![(a, a + 6), (b, b + 6)]);
-        assert!(clipped.starts_with('…') && clipped.ends_with('…'));
-        assert!(clipped.len() <= PREVIEW_LINE_MAX + 2 * '…'.len_utf8());
-        assert_eq!(hits.len(), 1);
-        assert_eq!(&clipped[hits[0].0..hits[0].1], "needle");
-        // No hits (a context line): its start.
-        let (clipped, _) = clip_line(text, vec![]);
-        assert!(clipped.starts_with('ü') && clipped.ends_with('…'));
-    }
-
-    #[test]
-    fn quit_signals_kill_the_children() {
-        let _serial = serial();
-        use std::os::unix::process::ExitStatusExt;
-        let child = Command::new("sleep").arg("10").process_group(0).spawn().unwrap();
-        let mut group = Group::new(child);
-        handle_quit_signals();
-        unsafe { libc::raise(libc::SIGTERM) };
-        assert!(QUIT.load(Ordering::Relaxed)); // the main loop quits and restores the terminal
-        assert_eq!(group.0.wait().unwrap().signal(), Some(libc::SIGKILL));
-    }
-
-    #[test]
-    fn case_and_whole_words_match_like_rga() {
-        let re = |q, case, word| name_regex(q, case, word).unwrap();
-        assert!(re("report", false, false).is_match(basename("docs/Q3-Report.pdf")));
-        assert!(!re("report", false, false).is_match(basename("report/notes.md"))); // directory doesn't count
-        assert!(re("Report", false, false).is_match("report.pdf")); // case is ignored, even with uppercase
-        assert!(!re("report", true, false).is_match("Report.pdf") && re("Report", true, false).is_match("Report.pdf"));
-        // Whole words: between non-word characters or the ends; `_` and digits are word characters.
-        assert!(re("plan", false, true).is_match("my plan.md") && re("plan", false, true).is_match("plan"));
-        assert!(!re("plan", false, true).is_match("plans.md") && !re("plan", false, true).is_match("my_plan"));
-        assert!(re("a|plan", false, true).is_match("plan-b")); // the whole alternation is wrapped
-        assert!(re(&regex::escape("c++"), false, true).is_match("c++ notes")); // ends in a non-word char
-        assert!(name_regex("(", false, true).unwrap_err().to_string().contains("unclosed group"));
-        // rga gets the same, explicitly (a ripgrep config may say --smart-case).
-        let mut app = App::new("q".into(), Mode::Contents);
-        assert_eq!(app.match_args(), ["--ignore-case"]);
-        (app.case, app.word, app.fixed) = (true, true, true);
-        assert_eq!(app.command("rga").get_args().collect::<Vec<_>>(), ["--case-sensitive", "--word-regexp", "--fixed-strings"]);
-        assert_eq!(app.command("rg").get_args().count(), 0); // rg --files has no pattern
-    }
-
-    #[test]
-    fn long_dirs_are_shortened_from_the_left() {
-        assert_eq!(fit_dir("a/b/", "c.txt", 20), "a/b/");
-        assert_eq!(fit_dir("very/deep/sub/", "c.txt", 12), "…p/sub/");
-        assert_eq!(fit_dir("dir/", "a-very-long-name.pdf", 10), "…");
-    }
-
-    #[test]
-    fn cursor_editing_handles_multibyte_chars() {
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        let mut input = Input::new("aü".into());
-        assert!(!input.edit(key(KeyCode::Left)));
-        assert!(input.edit(key(KeyCode::Char('x'))));
-        assert_eq!((input.text.as_str(), input.cursor), ("axü", 2));
-        input.edit(key(KeyCode::Right));
-        input.edit(key(KeyCode::Backspace));
-        input.edit(key(KeyCode::Left));
-        input.edit(key(KeyCode::Delete));
-        assert_eq!((input.text.as_str(), input.cursor), ("a", 1));
-        assert!(!input.edit(key(KeyCode::Delete))); // nothing right of the cursor
-    }
-
-    fn hit(path: &str, hits: u64, size: u64) -> FileHit {
-        let modified = UNIX_EPOCH + Duration::from_secs(size);
-        FileHit { path: path.into(), hits, name_match: false, dir: false, size, modified }
-    }
-
-    #[test]
-    fn name_search_finds_directories_once() {
-        let re = name_regex("plan", false, false).unwrap();
-        let mut seen = HashSet::new();
-        let paths = |msgs: Vec<Msg>| {
-            msgs.into_iter()
-                .map(|m| match m {
-                    Msg::Found(f) => f.path,
-                    _ => unreachable!(),
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(paths(name_matches(&re, false, "a/plans/x/ROADMAP.md", &mut seen)), ["a/plans"]);
-        assert!(paths(name_matches(&re, false, "a/plans/x/other.txt", &mut seen)).is_empty()); // already listed
-        assert_eq!(paths(name_matches(&re, false, "a/plans/plan.txt", &mut seen)), ["a/plans/plan.txt"]);
-        assert_eq!(paths(name_matches(&re, false, "b/plans/y.md", &mut seen)), ["b/plans"]);
-        assert!(paths(name_matches(&re, false, "planet.md", &mut seen)).len() == 1);
-        let mut seen = HashSet::new(); // folders only
-        assert_eq!(paths(name_matches(&re, true, "a/plans/plan.txt", &mut seen)), ["a/plans"]);
-        assert!(paths(name_matches(&re, true, "planet.md", &mut seen)).is_empty());
-    }
-
-    #[test]
-    fn sorting_keeps_the_users_selection() {
-        let mut app = App::new("q".into(), Mode::Contents);
-        for h in [hit("b/z.txt", 1, 30), hit("a/y.pdf", 5, 10), hit("c/x.md", 3, 20)] {
-            app.add(h);
-        }
-        let order = |app: &App| app.order.iter().map(|&i| app.files[i].path.as_str()).collect::<Vec<_>>().join(" ");
-        app.sort_files();
-        assert_eq!(order(&app), "a/y.pdf c/x.md b/z.txt"); // hits, descending
-        assert_eq!(app.list.selected(), Some(0)); // untouched selection stays on top
-        app.move_selection(true); // c/x.md
-        for (sort, expected) in [
-            (Sort::Name, "c/x.md a/y.pdf b/z.txt"),
-            (Sort::Path, "a/y.pdf b/z.txt c/x.md"),
-            (Sort::Type, "c/x.md a/y.pdf b/z.txt"),
-            (Sort::Size, "b/z.txt c/x.md a/y.pdf"),
-            (Sort::Modified, "b/z.txt c/x.md a/y.pdf"),
-        ] {
-            app.sort = sort;
-            app.sort_files();
-            assert_eq!(order(&app), expected, "{sort:?}");
-            assert_eq!(app.selected().unwrap().path, "c/x.md", "{sort:?}");
-        }
-        app.reverse = true; // modified, newest last
-        app.sort_files();
-        assert_eq!(order(&app), "a/y.pdf c/x.md b/z.txt");
-        assert_eq!(app.selected().unwrap().path, "c/x.md");
-        assert_eq!(parse_sort("size reverse\n"), Some((Sort::Size, true)));
-        assert_eq!(parse_sort("name"), Some((Sort::Name, false)));
-        assert_eq!(parse_sort("bogus"), None);
-        app.add(hit("c/x.md", 0, 20)); // the same file found by name: merged, not duplicated
-        assert_eq!(app.files.len(), 3);
-    }
-
-    #[test]
-    fn switching_modes_back_restores_finished_results() {
-        let _serial = serial(); // the name searches it starts run `rg --files`
-        let mut app = App::new("zzqq-no-such-name".into(), Mode::Contents);
-        app.searched = app.query.text.clone();
-        for h in [hit("a.txt", 2, 1), hit("b.txt", 1, 1)] {
-            app.add(h);
-        }
-        app.sort_files();
-        app.move_selection(true);
-        app.set_mode(Mode::Names); // caches the finished contents search, starts a name search
-        assert!(app.files.is_empty());
-        app.set_mode(Mode::Contents);
-        assert_eq!(app.files.len(), 2);
-        assert_eq!(app.selected().unwrap().path, "b.txt");
-        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)); // typing, then Tab
-        assert!(app.search_due.is_some()); // within the debounce: one search, not two
-        app.set_mode(Mode::Names);
-        assert!(app.search_due.is_none());
-    }
-
-    #[test]
-    fn folder_preview_stops_at_the_limit() {
-        let _serial = serial();
-        let root = std::env::temp_dir().join(format!("grepvine-dir-{}", std::process::id()));
-        let preview = |files: usize| {
-            let dir = root.join(files.to_string());
-            fs::create_dir_all(&dir).unwrap();
-            for i in 0..files {
-                fs::write(dir.join(format!("{i}.txt")), "").unwrap();
-            }
-            let mut app = App::new("q".into(), Mode::Names);
-            let Msg::Found(hit) = found(dir.to_str().unwrap().into(), 0, true) else { unreachable!() };
-            app.add(hit);
-            app.list.select(Some(0));
-            app.start_preview();
-            let start = Instant::now();
-            while app.preview_loading && start.elapsed() < Duration::from_secs(10) {
-                app.receive();
-            }
-            (app.preview.len(), app.info)
-        };
-        assert_eq!(preview(PREVIEW_MAX_FILES), (PREVIEW_MAX_FILES, "1000 files".into()));
-        assert_eq!(preview(PREVIEW_MAX_FILES + 1), (PREVIEW_MAX_FILES, "1000+ files".into()));
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn preview_scrolls_no_further_than_its_end() {
-        let mut app = App::new("q".into(), Mode::Contents);
-        app.preview = (1..=10).map(|n| PreviewLine { number: Some(n), text: "x".into(), hits: vec![] }).collect();
-        app.preview_scroll = 100;
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8)).unwrap();
-        terminal.draw(|f| app.draw_preview(f, Rect::new(0, 0, 40, 8))).unwrap();
-        assert_eq!(app.preview_scroll, 4); // 10 lines, 6 rows inside the borders
-    }
-
-    #[test]
-    fn preview_border_counts_hits() {
-        let mut app = App::new("q".into(), Mode::Contents);
-        let Msg::Found(f) = found("a.txt".into(), 12, false) else { unreachable!() };
-        app.files.push(f);
-        app.view.push(0);
-        app.list.select(Some(0));
-        let hit = |n| PreviewLine { number: Some(n), text: "x".into(), hits: if n % 5 == 0 { vec![(0, 1)] } else { vec![] } };
-        app.preview = (1..=30).map(hit).collect(); // hit lines 5, 10, …, 30
-        let top = |app: &mut App, width| {
-            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 8)).unwrap();
-            terminal.draw(|f| app.draw_preview(f, Rect::new(0, 0, width, 8))).unwrap();
-            (0..width).map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_string()).collect::<String>()
-        };
-        assert!(top(&mut app, 40).ends_with("─ 12 hits · 1/6 ╮"), "{}", top(&mut app, 40));
-        app.preview[1].hits = vec![(0, 1)]; // a second hit line within the top margin
-        assert!(top(&mut app, 40).ends_with(" 12 hits · 1/7 ╮"));
-        app.preview[1].hits.clear();
-        app.preview_area = Rect::new(0, 0, 40, 8);
-        app.jump_to_hit(true); // to hit line 5, already counted: it was on screen from the start
-        app.jump_to_hit(true);
-        assert!(top(&mut app, 40).ends_with(" 12 hits · 2/6 ╮"));
-        assert!(top(&mut app, 22).ends_with(" 12 hits ╮")); // narrow: the count alone
-        app.preview = (1..=PREVIEW_MAX_MATCHES as u64).map(|n| PreviewLine { number: Some(n), text: "x".into(), hits: vec![(0, 1)] }).collect();
-        assert!(top(&mut app, 50).ends_with(" 12 hits · first 300 lines ╮"));
-    }
-
-    #[test]
-    fn lines_that_arent_utf8_are_skipped_not_the_end() {
-        let _serial = serial();
-        let mut app = App::new(String::new(), Mode::Names);
-        let mut cmd = Command::new("printf");
-        cmd.arg(r"a\n\377\nb\n"); // \377: a byte that isn't UTF-8, as in a Latin-1 file name
-        let _job = app.spawn(1, cmd, |l| Some(Msg::Info(l.to_string())));
-        let lines: Vec<String> = app
-            .rx
-            .iter()
-            .map_while(|(_, m)| if let Msg::Info(l) = m { Some(l) } else { None })
-            .collect();
-        assert_eq!(lines, ["a", "b"]);
-    }
-
-    #[test]
-    fn rga_errors_are_boiled_down_to_their_cause() {
-        let missing_tool = "rg: x.pdf: preprocessor command failed: '\"rga-preproc\" \"x.pdf\"':\n\
-            -------------------------------------------------------------------------------\n\
-            x.pdf adapter: poppler\nError: during preprocessing\n\nCaused by:\n    \
-            0: run_adapter(/a/x.pdf)\n    1: adapting /a/x.pdf via poppler failed\n    \
-            2: Could not find executable \"pdftotext\".\n\
-            -------------------------------------------------------------------------------\n\
-            {\"data\":{},\"type\":\"summary\"}\n";
-        assert_eq!(read_errors(missing_tool.as_bytes()).0.unwrap(), "couldn't read x.pdf: Could not find executable \"pdftotext\".");
-        let broken = "rg: a.pdf: preprocessor command failed: '\"rga-preproc\" \"a.pdf\"': \n\
-            Syntax Error: Couldn't read xref table\nError: copying adapter output to stdout\n\nCaused by:\n    \
-            0: adapting /a/a.pdf.txt via postprocpagebreaks failed\n    \
-            1: subprocess: Command { std: \"pdftotext\" \"-\" \"-\", kill_on_drop: false }\n    \
-            2: ExitStatus(unix_wait_status(256))\n\
-            rg: b.pdf: preprocessor command failed: '\"rga-preproc\" \"b.pdf\"': \n";
-        assert_eq!(read_errors(broken.as_bytes()).0.unwrap(), "couldn't read a.pdf and 1 more file");
-        let regex = "regex parse error:\n    (?:a{2,1})\n        ^^^^^\nerror: invalid repetition count range\n";
-        assert_eq!(read_errors(regex.as_bytes()).0.unwrap(), "error: invalid repetition count range");
-        assert_eq!(read_errors(&b""[..]), (None, vec![]));
-        // Each unread file with what its tool said, else the innermost cause.
-        let unread = |s: &str| read_errors(s.as_bytes()).1;
-        assert_eq!(unread(missing_tool), [("x.pdf".into(), "Could not find executable \"pdftotext\".".into())]);
-        assert_eq!(
-            unread(broken),
-            [("a.pdf".into(), "Syntax Error: Couldn't read xref table".into()), ("b.pdf".into(), "no reason given".into())]
-        );
-        let denied = "rg: ./secret.txt: Permission denied (os error 13)\n";
-        assert_eq!(unread(denied), [("./secret.txt".into(), "Permission denied (os error 13)".into())]);
-    }
-
-    #[test]
-    fn errors_show_when_nothing_was_found_and_notes_expire() {
-        let mut app = App::new("q".into(), Mode::Contents);
-        (app.search_id, app.pending) = (7, 1);
-        app.tx.send((7, Msg::Done)).unwrap();
-        assert!(app.receive());
-        assert!(!app.receive()); // nothing new: no redraw
-        app.tx.send((7, Msg::Error("rga: Could not find executable".into()))).unwrap(); // after Done
-        assert!(app.receive());
-        assert_eq!(app.message.as_ref().unwrap().0, "rga: Could not find executable");
-        app.tx.send((8, Msg::Done)).unwrap(); // an old job's message
-        assert!(!app.receive());
-        assert!(!app.expire_message()); // errors stay
-        app.notify("opened x".into());
-        assert!(!app.expire_message());
-        app.message.as_mut().unwrap().2 = Instant::now().checked_sub(MESSAGE_TIME);
-        assert!(app.expire_message() && app.message.is_none());
-        app.add(hit("a.txt", 1, 1)); // other files matched: still say that some were skipped
-        app.tx.send((7, Msg::Error("rga: x".into()))).unwrap();
-        app.receive();
-        assert_eq!(app.message.as_ref().unwrap().0, "rga: x");
-    }
-
-    #[test]
-    fn click_areas_cover_their_labels_at_any_width() {
-        // Width, whether "all files" is shortened, and how much of the query shows (it scrolls).
-        for (width, short, query) in [(120, false, 32), (80, false, 15), (66, true, 17), (60, true, 11), (40, true, 33)] {
-            for all in [false, true] {
-                let mut app = App::new("x".repeat(60), Mode::Names);
-                app.all = all;
-                let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 12)).unwrap();
-                terminal.draw(|f| app.draw(f)).unwrap();
-                let buf = terminal.backend().buffer();
-                let text = |r: Rect| (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect::<String>();
-                let row = text(Rect::new(0, 1, width, 1));
-                assert_eq!(row.matches('x').count(), query, "{width}: {row}");
-                let label = |b| app.buttons.iter().find(|&&(_, x)| x == b).map(|&(r, _)| text(r));
-                if width == 40 {
-                    assert!(app.buttons.is_empty()); // no room for the menu
-                    continue;
-                }
-                let what = if short { "all" } else { "all files" };
-                assert_eq!(label(Button::All).unwrap(), format!(" {} {what} ", if all { '✓' } else { '○' }));
-                assert_eq!(label(Button::Fixed).unwrap(), " .* ");
-                let toggles = (label(Button::Case), label(Button::Word));
-                if width > 66 {
-                    assert_eq!(toggles, (Some(" Aa ".into()), Some(" ab ".into())));
-                } else {
-                    assert_eq!(toggles, (None, None)); // off, so hidden when narrow
-                }
-                for m in MODES {
-                    assert_eq!(label(Button::Mode(m)).unwrap(), format!(" {} ", m.label()));
-                }
-                assert!(row.ends_with(" │"), "{width}: {row}"); // the menu ends at the border
-                assert!(text(app.sort_rect).contains("hits") || width < 60);
-            }
-        }
-    }
-
-    #[test]
-    fn long_filters_scroll_to_the_cursor() {
-        let mut app = App::new("q".into(), Mode::Contents);
-        app.add(hit("a.txt", 1, 1));
-        app.sort_files();
-        (app.focus, app.filter) = (Focus::Filter, Input::new("abcdefghijklmnopqrstuvwxyz".into()));
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 6)).unwrap();
-        terminal.draw(|f| app.draw_list(f, Rect::new(0, 0, 30, 6))).unwrap();
-        let buf = terminal.backend().buffer();
-        let bottom: String = (0..30).map(|x| buf[(x, 5)].symbol()).collect();
-        assert!(bottom.starts_with("╰ filter ❯ ") && bottom.contains("xyz ─╯"), "{bottom}");
-        terminal.backend_mut().assert_cursor_position((28 - 1, 5)); // after "z", before " ─╯"
-    }
-
-    #[test]
-    fn remembering_a_setting_keeps_the_others() {
-        assert_eq!(updated_words("", &["case"], Some("case")), "case");
-        assert_eq!(updated_words("names all case", &["case"], None), "names all");
-        assert_eq!(updated_words("names all", &MODE_WORDS, Some("both")), "all both");
-        assert_eq!(updated_words("case case", &["case"], Some("case")), "case"); // no duplicates
-    }
-
-    #[test]
-    fn fields_say_how_to_leave_them() {
-        let mut app = App::new("q".into(), Mode::Contents);
-        let bottom = |app: &mut App, width| {
-            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 12)).unwrap();
-            terminal.draw(|f| app.draw_search(f, Rect::new(0, 0, width, 3))).unwrap();
-            (0..width).map(|x| terminal.backend().buffer()[(x, 2)].symbol().to_string()).collect::<String>()
-        };
-        assert!(bottom(&mut app, 80).starts_with("╰ ^g files ─") && !bottom(&mut app, 80).contains("back"));
-        app.focus = Focus::Globs;
-        let row = bottom(&mut app, 80);
-        assert!(row.starts_with("╰ files ❯ e.g. *.pdf !old/  ^g back to query · esc clear ─"), "{row}");
-        assert!(bottom(&mut app, 50).contains("!old/  ^g back · esc clear ─"));
-        assert!(bottom(&mut app, 36).contains("!old ^g back ─")); // the example cut short
-        assert!(!bottom(&mut app, 30).contains("^g back")); // no room: 12 cells for the text first
-        (app.focus, app.globs) = (Focus::Query, Input::new("*.pdf".into()));
-        assert!(bottom(&mut app, 80).starts_with("╰ files ❯ *.pdf  ^g edit ─")); // how to get back in
-    }
-
-    #[test]
-    fn scrolling_the_list_keeps_the_selection_while_it_can() {
-        use KeyModifiers as M;
-        let mut app = App::new("q".into(), Mode::Contents);
-        for i in 0..20 {
-            app.add(hit(&format!("f{i:02}.txt"), 1, 1));
-        }
-        app.sort_files();
-        app.list_inner = Rect::new(1, 1, 20, 5);
-        app.list.select(Some(2));
-        app.list_area = Rect::new(0, 0, 22, 7);
-        let wheel_down = |app: &mut App| {
-            app.handle_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: 2, row: 2, modifiers: M::NONE })
-        };
-        let state = |app: &App| (app.list.offset(), app.list.selected().unwrap());
-        wheel_down(&mut app);
-        assert_eq!(state(&app), (3, 3)); // the wheel scrolls 3 rows; row 2 left the view, so it moves along
-        app.handle_key(KeyEvent::new(KeyCode::Up, M::ALT));
-        assert_eq!(state(&app), (2, 3)); // still in view: stays
-        for _ in 0..10 {
-            wheel_down(&mut app);
-        }
-        assert_eq!(state(&app), (15, 15)); // no further than the end
-        app.handle_key(KeyEvent::new(KeyCode::Up, M::ALT));
-        assert_eq!(state(&app), (14, 15));
-        assert!(app.touched);
-    }
-
-    #[test]
-    fn double_clicks_follow_the_file_not_the_row() {
-        let mut app = App::new("q".into(), Mode::Contents);
-        for h in [hit("a.txt", 2, 1), hit("b.txt", 1, 1)] {
-            app.add(h);
-        }
-        app.sort_files();
-        app.list_inner = Rect::new(1, 1, 20, 5);
-        let click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 2, row: 1, modifiers: KeyModifiers::NONE };
-        app.handle_mouse(click); // a.txt
-        app.view.swap(0, 1); // a re-sort moves b.txt into that row
-        app.handle_mouse(click);
-        assert!(app.message.is_none()); // not opened
-        assert_eq!(app.last_click.as_ref().unwrap().1, "b.txt");
-        let Msg::Found(dir) = found(std::env::temp_dir().to_str().unwrap().into(), 0, true) else { unreachable!() };
-        assert_eq!((dir.dir, dir.size), (true, 0)); // folders sort as size 0
-    }
-
-    #[test]
-    fn fuzzy_filter_matches_terms_in_order() {
-        assert!(fuzzy_match("rdmp", "plans/ROADMAP.md"));
-        assert!(fuzzy_match("plan  road", "plans/ROADMAP.md")); // every term, any order between them
-        assert!(!fuzzy_match("pmdr", "plans/ROADMAP.md")); // letters out of order
-        assert!(!fuzzy_match("plan xyz", "plans/ROADMAP.md"));
-        assert!(!fuzzy_match("rd", "src/main.rs")); // no d
-        assert!(!fuzzy_match("Rd", "plans/roadmap.md")); // uppercase: case-sensitive
-    }
-
-    #[test]
-    fn file_patterns_limit_the_search_and_bad_ones_say_so() {
-        let _serial = serial();
-        use KeyModifiers as M;
-        let press = |app: &mut App, code, mods| app.handle_key(KeyEvent::new(code, mods));
-        let mut app = App::new("q".into(), Mode::Names);
-        app.globs = Input::new("*.pdf  !old/".into());
-        assert_eq!(app.command("rg").get_args().collect::<Vec<_>>(), ["--iglob=*.pdf", "--iglob=!old/"]);
-        // Editing them (Ctrl-G) drops the listing name search reuses; Esc clears them.
-        app.listing = Some((Instant::now(), Arc::new(Vec::new())));
-        press(&mut app, KeyCode::Char('g'), M::CONTROL);
-        press(&mut app, KeyCode::Char('['), M::NONE);
-        assert_eq!((app.globs.text.as_str(), app.query.text.as_str()), ("*.pdf  !old/[", "q"));
-        assert!(app.listing.is_none() && app.search_due.is_some());
-        // rg's complaint (here from `rg --files`, whose other errors are dropped) shows as such.
-        app.start_search();
-        let start = Instant::now();
-        // The error comes from the stderr thread, so it may arrive after Done.
-        while (app.pending > 0 || app.glob_error.is_none()) && start.elapsed() < Duration::from_secs(10) {
-            app.receive();
-        }
-        assert_eq!(app.glob_error.as_deref(), Some("unclosed character class; missing ']'"));
-        assert!(app.search_error.is_none());
-        press(&mut app, KeyCode::Esc, M::NONE);
-        assert_eq!((app.globs.text.as_str(), app.focus), ("", Focus::Query));
-    }
-
-    #[test]
-    fn ctrl_c_stops_a_search_and_ctrl_x_lists_unread_files() {
-        let _serial = serial(); // switching modes searches
-        use KeyModifiers as M;
-        let press = |app: &mut App, code, mods| app.handle_key(KeyEvent::new(code, mods));
-        let mut app = App::new("q".into(), Mode::Contents);
-        (app.search_id, app.pending, app.searched) = (7, 1, "q".into());
-        app.add(hit("a.txt", 1, 1));
-        app.tx.send((7, Msg::Unread(vec![("b.pdf".into(), "broken".into()), ("a.pdf".into(), "broken".into())]))).unwrap();
-        app.receive();
-        assert!(!press(&mut app, KeyCode::Char('c'), M::CONTROL)); // stops, doesn't quit
-        assert!(app.stopped && app.pending == 0 && app.files.len() == 1);
-        app.tx.send((7, Msg::Found(hit("late.txt", 1, 1)))).unwrap(); // from the stopped search
-        app.receive();
-        assert_eq!(app.files.len(), 1);
-        app.set_mode(Mode::Names);
-        assert!(app.cache[Mode::Contents as usize].is_none()); // incomplete: not kept
-        // The list of unread files, sorted; arrows scroll it, other keys close it and still work.
-        app.unread = vec![("a.pdf".into(), "broken".into()), ("b.pdf".into(), "broken".into())];
-        press(&mut app, KeyCode::Char('x'), M::CONTROL);
-        assert!(app.show_unread);
-        press(&mut app, KeyCode::Down, M::NONE);
-        assert_eq!((app.show_unread, app.unread_scroll), (true, 1));
-        press(&mut app, KeyCode::Char('z'), M::NONE);
-        assert!(!app.show_unread && app.query.text == "qz");
-        app.pending = 0;
-        assert!(press(&mut app, KeyCode::Char('c'), M::CONTROL)); // nothing running: quits
-    }
-
-    #[test]
-    fn the_filter_narrows_the_list_without_searching() {
-        use KeyModifiers as M;
-        let press = |app: &mut App, code, mods| app.handle_key(KeyEvent::new(code, mods));
-        let mut app = App::new("q".into(), Mode::Contents);
-        for h in [hit("plans/ROADMAP.md", 3, 1), hit("src/main.rs", 2, 1), hit("README.md", 1, 1)] {
-            app.add(h);
-        }
-        app.sort_files();
-        let rows = |app: &App| app.view.iter().map(|&i| app.files[i].path.as_str()).collect::<Vec<_>>().join(" ");
-        press(&mut app, KeyCode::Char('f'), M::CONTROL);
-        for c in "rmd".chars() {
-            press(&mut app, KeyCode::Char(c), M::NONE);
-        }
-        assert_eq!((app.query.text.as_str(), app.filter.text.as_str()), ("q", "rmd"));
-        assert!(app.search_due.is_none()); // typing went to the filter
-        assert_eq!(rows(&app), "plans/ROADMAP.md README.md");
-        press(&mut app, KeyCode::Down, M::NONE);
-        assert_eq!(app.selected().unwrap().path, "README.md");
-        app.add(hit("docs/rmd.txt", 1, 1)); // streaming in: shown if it passes
-        app.add(hit("src/lib.rs", 1, 1));
-        assert_eq!(rows(&app), "plans/ROADMAP.md README.md docs/rmd.txt");
-        assert!(!press(&mut app, KeyCode::Esc, M::NONE)); // clears the filter, doesn't quit
-        assert_eq!((app.focus, app.view.len()), (Focus::Query, 5));
-        assert_eq!(app.selected().unwrap().path, "README.md"); // still on it
-        assert!(press(&mut app, KeyCode::Esc, M::NONE)); // now Esc quits
-    }
-
-    #[test]
-    fn shift_arrows_jump_between_hits() {
-        let mut app = App::new("q".into(), Mode::Contents);
-        app.preview = (1..=30)
-            .map(|n| PreviewLine { number: Some(n), text: "x".into(), hits: if n % 15 == 10 { vec![(0, 1)] } else { vec![] } })
-            .collect();
-        app.preview_area = Rect::new(0, 0, 42, 10);
-        let mut jumps = Vec::new();
-        for down in [true, true, true, false, false] {
-            app.jump_to_hit(down);
-            jumps.push(app.preview_scroll);
-        }
-        // Hits on lines 10 and 25 (rows 9 and 24), shown 3 rows below the top; no hit further on.
-        assert_eq!(jumps, [6, 21, 21, 6, 6]);
-    }
-
-    #[test]
-    fn wrapped_preview_lines_stay_right_of_the_line_numbers() {
-        let rows = |text: &str, width| -> Vec<String> {
-            wrap(&Line::from(text.to_string()), width, 7).iter().map(|l| l.to_string()).collect()
-        };
-        assert_eq!(rows("   12  one two three four", 18), ["   12  one two ", "       three four"]);
-        assert_eq!(rows("   12  abcdefghijklmnopq", 18), ["   12  abcdefghijk", "       lmnopq"]); // no space: hard break
-        assert_eq!(rows("    1  ab", 18), ["    1  ab"]);
-        assert_eq!(rows("", 18), [""]);
-        assert_eq!(rows("   12  abcdef", 10), ["   12  abc", "def"]); // too narrow to indent
-        assert_eq!(rows("ab界c", 3), ["ab", "界c"]); // wide chars don't get split
-    }
-
-    #[test]
-    fn fixed_strings_take_regex_characters_literally() {
-        let _serial = serial();
-        let mut app = App::new("(draft".into(), Mode::Names);
-        app.start_search();
-        assert_eq!(app.query_error.as_deref(), Some("unclosed group"));
-        app.fixed = true;
-        app.start_search();
-        assert!(app.query_error.is_none() && app.pending == 1);
-        let mut cmd = app.command("rga");
-        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--ignore-case", "--fixed-strings"]);
-        cmd = app.command("rg"); // rg --files has no pattern
-        assert_eq!(cmd.get_args().count(), 0);
-        // A file found only by name still previews its start (`-e ^` isn't taken literally).
-        let f = std::env::temp_dir().join(format!("grepvine-fixed-{}.txt", std::process::id()));
-        fs::write(&f, "first\nsecond\n").unwrap();
-        app.searches.clear();
-        app.add(FileHit { path: f.to_str().unwrap().into(), ..hit("", 0, 0) });
-        app.list.select(Some(0));
-        app.start_preview();
-        let start = Instant::now();
-        while app.preview_loading && start.elapsed() < Duration::from_secs(10) {
-            app.receive();
-        }
-        fs::remove_file(&f).unwrap();
-        assert_eq!(app.preview.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["first", "second"]);
-    }
-
-    #[test]
-    fn dates_like_ls() {
-        let old = short_date(UNIX_EPOCH + Duration::from_secs(1_000_000_000)); // 2001-09-09 UTC
-        assert!(old.starts_with("Sep ") && old.ends_with("  2001") && old.len() == 12, "{old}");
-        let now = short_date(SystemTime::now());
-        assert!(now.len() == 12 && now.as_bytes()[9] == b':', "{now}");
-    }
-
-    #[test]
-    fn word_boundaries() {
-        assert_eq!(word_left("foo bar", 7), 4);
-        assert_eq!(word_left("foo bar  ", 9), 4);
-        assert_eq!(word_left("foo.bär", 4), 0);
-        assert_eq!(word_right("foo bär baz", 3), 8);
-        assert_eq!(word_right("foo", 0), 3);
-    }
-
-    #[test]
-    fn mac_and_linux_editing_keys() {
-        use KeyModifiers as M;
-        let press = |app: &mut App, code, mods| {
-            app.handle_key(KeyEvent::new(code, mods));
-        };
-        let mut app = App::new("one two three".into(), Mode::Contents);
-        press(&mut app, KeyCode::Left, M::ALT); // ⌥← (CSI form)
-        press(&mut app, KeyCode::Char('b'), M::ALT); // ⌥← (Esc b form)
-        assert_eq!(app.query.cursor, 4);
-        press(&mut app, KeyCode::Right, M::CONTROL); // Ctrl+→ on Linux
-        assert_eq!(app.query.cursor, 7);
-        press(&mut app, KeyCode::Backspace, M::ALT); // ⌥⌫
-        assert_eq!((app.query.text.as_str(), app.query.cursor), ("one  three", 4));
-        press(&mut app, KeyCode::Char('h'), M::CONTROL); // Ctrl+Backspace on Linux
-        assert_eq!(app.query.text, " three");
-        press(&mut app, KeyCode::End, M::NONE);
-        press(&mut app, KeyCode::Char('u'), M::CONTROL); // ⌘⌫ as Ghostty/iTerm2 send it
-        assert_eq!((app.query.text.as_str(), app.query.cursor), ("", 0));
-        press(&mut app, KeyCode::Char('x'), M::NONE);
-        press(&mut app, KeyCode::Char('@'), M::CONTROL | M::ALT); // AltGr
-        press(&mut app, KeyCode::Char('q'), M::ALT); // stray Alt combo: ignored
-        assert_eq!(app.query.text, "x@");
-        app.paste("a\tb\n"); // a copied line: the newline isn't Enter, the tab isn't Tab
-        assert_eq!((app.query.text.as_str(), app.mode), ("x@a b", Mode::Contents));
-    }
-
-    #[test]
-    fn obsidian_urls_only_for_notes_in_vaults() {
-        let root = std::env::temp_dir().join(format!("grepvine-test-{}", std::process::id()));
-        fs::create_dir_all(root.join("vault/.obsidian")).unwrap();
-        fs::create_dir_all(root.join("vault/sub dir")).unwrap();
-        for f in ["vault/sub dir/nöte.md", "vault/Upper.MD", "vault/doc.pdf", "plain.md"] {
-            fs::write(root.join(f), "x").unwrap();
-        }
-        let url = obsidian_url(&root.join("vault/sub dir/nöte.md")).unwrap();
-        assert!(url.starts_with("obsidian://open?path=%2F") && url.ends_with("sub%20dir%2Fn%C3%B6te.md"));
-        assert!(obsidian_url(&root.join("vault/Upper.MD")).is_some());
-        assert!(obsidian_url(&root.join("vault/doc.pdf")).is_none());
-        assert!(obsidian_url(&root.join("plain.md")).is_none());
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn sizes_and_line_counts() {
-        assert_eq!(to_256(rgb(0xFF8700)), Color::Indexed(208));
-        assert_eq!(to_256(Color::Indexed(7)), Color::Indexed(7));
-        assert_eq!(to_256(rgb(0x808080)), Color::Indexed(244)); // grey ramp
-        assert_eq!(to_256(rgb(0x2E1F57)), Color::Indexed(237)); // grape's selection: dark grey, not navy
-        assert_eq!(human_size(512), "512 B");
-        assert_eq!(human_size(2_411_725), "2.3 MB");
-        let f = std::env::temp_dir().join(format!("grepvine-lines-{}.txt", std::process::id()));
-        let lines = |text: &[u8]| {
-            fs::write(&f, text).unwrap();
-            length(f.to_str().unwrap(), text.len() as u64)
-        };
-        assert_eq!(lines(b"a\nb\nc").as_deref(), Some("3 lines"));
-        assert_eq!(lines(b"a\nb\n").as_deref(), Some("2 lines"));
-        assert_eq!(lines(b"").as_deref(), Some("0 lines"));
-        assert_eq!(lines(&b"x\n".repeat(100_000)).as_deref(), Some("100000 lines")); // several chunks
-        assert_eq!(lines(b"PK\x03\x04\0\0"), None); // binary
-        fs::remove_file(&f).unwrap();
-    }
-}
+mod tests;
