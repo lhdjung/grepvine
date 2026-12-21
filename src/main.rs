@@ -49,6 +49,8 @@ const PREVIEW_MAX_MATCHES: usize = 300;
 const PREVIEW_LINE_MAX: usize = 4096;
 /// How long name searches reuse the folder listing (`rg --files`) instead of walking it again.
 const LISTING_TTL: Duration = Duration::from_secs(30);
+/// rg's and rga's flags for searching ignored and hidden files too.
+const ALL_FILES: [&str; 3] = ["--no-ignore", "--hidden", "--glob=!.git"];
 /// Room the query keeps before the mode menu drops its key hints (and, if that's not enough,
 /// shortens "all files"); below the smaller amount the menu goes.
 const QUERY_ROOM: (u16, u16) = (16, 8);
@@ -405,6 +407,8 @@ enum Msg {
     Error(String),
     /// Files rga couldn't read, with why.
     Unread(Vec<(String, String)>),
+    /// This many more names match, counting ignored and hidden files (see `count_skipped`).
+    Names(usize),
     Done,
 }
 
@@ -412,7 +416,7 @@ enum Msg {
 struct Group(Child);
 
 /// Process groups of the running children, for `on_quit_signal`.
-// ponytail: 8 slots, at most 3 groups run at once; a 9th would go unregistered.
+// ponytail: 8 slots, at most 4 groups run at once; a 9th would go unregistered.
 static GROUPS: [AtomicI32; 8] = [const { AtomicI32::new(0) }; 8];
 
 impl Group {
@@ -502,6 +506,10 @@ struct App {
     unread_scroll: u16,
     /// The search was stopped (Ctrl-C), so the results may be incomplete.
     stopped: bool,
+    /// The job counting the name matches among all files, ignored and hidden ones too (0: none),
+    /// how many it found so far, and how many the search itself found.
+    skipped_id: u64,
+    names: (usize, usize),
     /// Where the footer's message was drawn (a click on an error lists the unread files).
     message_rect: Rect,
     /// Footer message: text, color, and when it was shown if it's a note that expires.
@@ -589,6 +597,8 @@ impl App {
             show_unread: false,
             unread_scroll: 0,
             stopped: false,
+            skipped_id: 0,
+            names: (0, 0),
             message_rect: Rect::default(),
             message: None,
             preview_id: 0,
@@ -657,6 +667,7 @@ impl App {
         self.search_id = self.new_id();
         self.current.store(self.search_id, Ordering::Relaxed); // stops `filter_listing`
         self.pending = 0;
+        (self.skipped_id, self.names) = (0, (0, 0));
     }
 
     fn start_search(&mut self) {
@@ -703,12 +714,9 @@ impl App {
         if browse && self.globs.text.trim().is_empty() {
             return;
         }
-        // A trailing / limits name search to folders (an escaped \/ is just a slash).
-        let folders = query.ends_with('/') && !query.ends_with("\\/");
-        let name_query = if folders { &query[..query.len() - 1] } else { &query };
-        let name_query = if self.fixed { regex::escape(name_query) } else { name_query.to_string() };
         // Validate the regex once for both modes, so rga's errors are rarely about the query.
-        let re = match name_regex(&name_query, self.case, self.word) {
+        let (folders, re) = self.name_query();
+        let re = match re {
             _ if browse => None,
             Ok(re) => Some(re),
             Err(e) => {
@@ -731,7 +739,7 @@ impl App {
             // Browsing lists the files, not the folders they're in.
             let mut seen = HashSet::new();
             let mut matches = move |path: &str| match &re {
-                Some(re) => name_matches(re, folders, path, &mut seen),
+                Some(re) => name_matches(re, folders, path, &mut seen).into_iter().map(|p| found(p, 0, true)).collect(),
                 None => vec![found(path.to_string(), 0, false)],
             };
             let listing = self.listing.as_ref().filter(|(t, _)| t.elapsed() < LISTING_TTL);
@@ -758,6 +766,43 @@ impl App {
         self.pending = self.searches.len() + threads;
     }
 
+    /// The query for name search: whether it finds only folders, and its regex.
+    fn name_query(&self) -> (bool, Result<Regex, regex::Error>) {
+        let query = &self.query.text;
+        // A trailing / limits name search to folders (an escaped \/ is just a slash).
+        let folders = query.ends_with('/') && !query.ends_with("\\/");
+        let query = if folders { &query[..query.len() - 1] } else { query };
+        let query = if self.fixed { regex::escape(query) } else { query.to_string() };
+        (folders, name_regex(&query, self.case, self.word))
+    }
+
+    /// Once a name search is done, counts the matches among all files, so the list can say how
+    /// many it left out (`skipped`): a file that is there but ignored would seem not to exist.
+    // ponytail: walks the folder again after each search (50 ms for 35k files; the next search
+    // kills it); keep the listing as `listing` does if that's ever too much.
+    fn count_skipped(&mut self) {
+        if self.all || !self.mode.names() || self.query.text.is_empty() {
+            return;
+        }
+        let (folders, Ok(re)) = self.name_query() else { return };
+        self.names = (0, self.results.files().iter().filter(|f| f.name_match).count());
+        self.skipped_id = self.new_id();
+        let mut cmd = self.command("rg");
+        cmd.args(ALL_FILES).arg("--files");
+        let mut seen = HashSet::new();
+        let job = self.spawn(self.skipped_id, cmd, move |path| {
+            let n = name_matches(&re, folders, path, &mut seen).len();
+            (n > 0).then_some(Msg::Names(n))
+        });
+        self.searches.extend(job); // not `pending`: the search itself is done
+    }
+
+    /// Names that match but were left out, being ignored or hidden.
+    // ponytail: a file created since the listing (LISTING_TTL) counts too; ^o a does find it.
+    fn skipped(&self) -> usize {
+        self.names.0.saturating_sub(self.names.1)
+    }
+
     /// Name search over a cached listing, in a thread that stops once a newer search starts.
     fn filter_listing(&self, id: u64, list: Arc<Vec<String>>, mut matches: impl FnMut(&str) -> Vec<Msg> + Send + 'static) {
         let (tx, current) = (self.tx.clone(), self.current.clone());
@@ -778,7 +823,7 @@ impl App {
     fn command(&self, program: &str) -> Command {
         let mut cmd = Command::new(program);
         if self.all {
-            cmd.args(["--no-ignore", "--hidden", "--glob=!.git"]);
+            cmd.args(ALL_FILES);
         }
         // Case-insensitive, as `*.pdf` should find `SCAN.PDF` too.
         // ponytail: split on spaces, so a pattern can't contain one; `?` stands in for it.
@@ -929,7 +974,7 @@ impl App {
 
     /// Takes in what the jobs sent. True if anything changed (the screen needs a redraw).
     fn receive(&mut self) -> bool {
-        let (mut changed, mut new_files) = (false, false);
+        let (mut changed, mut new_files, mut finished) = (false, false, false);
         while let Ok((id, msg)) = self.rx.try_recv() {
             if id == self.search_id {
                 changed = true;
@@ -941,7 +986,10 @@ impl App {
                         self.add(hit);
                         new_files = true;
                     }
-                    Msg::Done => self.pending -= 1,
+                    Msg::Done => {
+                        self.pending -= 1;
+                        finished = self.pending == 0;
+                    }
                     Msg::Unread(files) => {
                         self.unread.extend(files);
                         self.unread.sort();
@@ -951,6 +999,11 @@ impl App {
                         None => self.search_error = Some(e),
                     },
                     _ => {}
+                }
+            } else if id == self.skipped_id {
+                if let Msg::Names(n) = msg {
+                    self.names.0 += n;
+                    changed = true;
                 }
             } else if id == self.preview_id {
                 changed = true;
@@ -977,6 +1030,9 @@ impl App {
             && let Some(walk) = self.walk.take()
         {
             self.listing = Some((Instant::now(), Arc::new(std::mem::take(&mut *walk.lock().unwrap()))));
+        }
+        if finished {
+            self.count_skipped();
         }
         // rga failed on some files (e.g. pdftotext missing): say so, also when other files matched,
         // or PDFs would vanish without a word. The error may arrive after Done, so this is
@@ -1109,6 +1165,7 @@ impl App {
         self.sort_files(); // the sort order or the filter may have changed meanwhile
         self.preview_path = self.selected().map(|f| f.path.clone());
         self.start_preview();
+        self.count_skipped();
     }
 
     /// Ctrl-C while searching: stop, keeping what was found so far.
@@ -1538,9 +1595,6 @@ impl App {
         } else if self.stopped {
             title.push(" stopped".fg(t.muted).italic());
         }
-        // When the title gets crowded (e.g. a long count + "searching…"), the word "sort" goes
-        // first, then the whole sort order: the count matters more.
-        let left = Line::from(title.clone()).width() + 4; // + corners and some border between
         let sort = [" sort ", " "].into_iter().map(|prefix| {
             Line::from(vec![
                 prefix.fg(t.muted),
@@ -1549,6 +1603,20 @@ impl App {
                 " ^s ".fg(t.accent),
             ])
         });
+        let mut left = Line::from(title.clone()).width() + 4; // + corners and some border between
+        if self.pending == 0 && self.skipped() > 0 {
+            // As many words as fit beside the sort order (without "sort").
+            let more = [" in ignored or hidden files", " skipped", ""].map(|what| {
+                vec![format!(" +{}", self.skipped()).fg(t.secondary).bold(), what.fg(t.muted), " ^o a".fg(t.accent).bold()]
+            });
+            let width = |m: &Vec<Span>| Line::from(m.clone()).width();
+            let room = (area.width as usize).saturating_sub(left + sort.clone().next_back().map_or(0, |l| l.width()));
+            let more = more.iter().find(|m| width(m) <= room).unwrap_or(&more[2]).clone();
+            left += width(&more);
+            title.extend(more);
+        }
+        // When the title gets crowded (e.g. a long count + "searching…"), the word "sort" goes
+        // first, then the whole sort order: the count matters more.
         let sort = sort.into_iter().find(|l| left + l.width() <= area.width as usize).unwrap_or_default();
         let w = sort.width() as u16;
         self.sort_rect = if w == 0 { Rect::default() } else { Rect::new(area.right().saturating_sub(w + 1), area.y, w, 1) };
@@ -2151,7 +2219,7 @@ fn found(path: String, hits: u64, name_match: bool) -> Msg {
 
 /// Name search on one `rg --files` line: the file, plus each directory above it the first time
 /// it shows up (rg doesn't list directories, and this way ignored ones stay out too).
-fn name_matches(re: &Regex, folders_only: bool, path: &str, seen: &mut HashSet<String>) -> Vec<Msg> {
+fn name_matches(re: &Regex, folders_only: bool, path: &str, seen: &mut HashSet<String>) -> Vec<String> {
     let mut out = Vec::new();
     let mut dir = path;
     while let Some(i) = dir.rfind('/') {
@@ -2160,11 +2228,11 @@ fn name_matches(re: &Regex, folders_only: bool, path: &str, seen: &mut HashSet<S
             break; // seen before, and so were its parents
         }
         if re.is_match(basename(dir)) {
-            out.push(found(dir.to_string(), 0, true));
+            out.push(dir.to_string());
         }
     }
     if !folders_only && re.is_match(basename(path)) {
-        out.push(found(path.to_string(), 0, true));
+        out.push(path.to_string());
     }
     out
 }

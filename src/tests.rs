@@ -49,6 +49,41 @@ fn name_search_reuses_the_listing() {
 }
 
 #[test]
+fn name_search_counts_the_ignored_matches_it_left_out() {
+    let _serial = serial();
+    let mut app = App::new(".gitignore".into(), Mode::Names); // hidden, so not found
+    let wait = |app: &mut App, done: fn(&App) -> bool| {
+        let start = Instant::now();
+        while !done(app) && start.elapsed() < Duration::from_secs(10) {
+            app.receive();
+        }
+        assert!(done(app));
+    };
+    app.start_search();
+    assert_eq!(app.skipped(), 0);
+    wait(&mut app, |a| a.skipped() > 0);
+    assert!(app.pending == 0 && app.results.files().is_empty()); // counted, not listed
+    let title = |app: &mut App, width| {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 12)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let (buf, r) = (terminal.backend().buffer(), app.list_area);
+        (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect::<String>()
+    };
+    app.names = (4, 1);
+    assert!(title(&mut app, 200).contains("0 results  +3 in ignored or hidden files ^o a"));
+    let narrow = title(&mut app, 100);
+    assert!(narrow.contains(" +3 skipped ^o a") && narrow.contains("hits ^s"), "{narrow}");
+    app.set_mode(Mode::Contents); // only names are counted
+    assert_eq!((app.skipped(), app.skipped_id), (0, 0));
+    app.set_mode(Mode::Names); // restored from the cache: counted again
+    wait(&mut app, |a| a.skipped() > 0);
+    app.toggle_all(); // now they're results
+    wait(&mut app, |a| a.pending == 0);
+    assert!(app.results.files().iter().any(|f| f.path == ".gitignore"));
+    assert_eq!((app.skipped(), app.skipped_id), (0, 0));
+}
+
+#[test]
 fn parses_preview_lines() {
     let m = r#"{"type":"match","data":{"path":{"text":"c.txt"},"lines":{"text":"l6 hello\tx\n"},"line_number":6,"absolute_offset":21,"submatches":[{"match":{"text":"hello"},"start":3,"end":8}]}}"#;
     let Some(Msg::Preview(l)) = parse_preview(m) else { panic!("no preview line") };
@@ -146,22 +181,14 @@ fn hit(path: &str, hits: u64, size: u64) -> FileHit {
 fn name_search_finds_directories_once() {
     let re = name_regex("plan", false, false).unwrap();
     let mut seen = HashSet::new();
-    let paths = |msgs: Vec<Msg>| {
-        msgs.into_iter()
-            .map(|m| match m {
-                Msg::Found(f) => f.path,
-                _ => unreachable!(),
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(paths(name_matches(&re, false, "a/plans/x/ROADMAP.md", &mut seen)), ["a/plans"]);
-    assert!(paths(name_matches(&re, false, "a/plans/x/other.txt", &mut seen)).is_empty()); // already listed
-    assert_eq!(paths(name_matches(&re, false, "a/plans/plan.txt", &mut seen)), ["a/plans/plan.txt"]);
-    assert_eq!(paths(name_matches(&re, false, "b/plans/y.md", &mut seen)), ["b/plans"]);
-    assert!(paths(name_matches(&re, false, "planet.md", &mut seen)).len() == 1);
+    assert_eq!(name_matches(&re, false, "a/plans/x/ROADMAP.md", &mut seen), ["a/plans"]);
+    assert!(name_matches(&re, false, "a/plans/x/other.txt", &mut seen).is_empty()); // already listed
+    assert_eq!(name_matches(&re, false, "a/plans/plan.txt", &mut seen), ["a/plans/plan.txt"]);
+    assert_eq!(name_matches(&re, false, "b/plans/y.md", &mut seen), ["b/plans"]);
+    assert!(name_matches(&re, false, "planet.md", &mut seen).len() == 1);
     let mut seen = HashSet::new(); // folders only
-    assert_eq!(paths(name_matches(&re, true, "a/plans/plan.txt", &mut seen)), ["a/plans"]);
-    assert!(paths(name_matches(&re, true, "planet.md", &mut seen)).is_empty());
+    assert_eq!(name_matches(&re, true, "a/plans/plan.txt", &mut seen), ["a/plans"]);
+    assert!(name_matches(&re, true, "planet.md", &mut seen).is_empty());
 }
 
 #[test]
