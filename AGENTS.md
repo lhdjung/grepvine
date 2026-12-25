@@ -6,6 +6,7 @@
 
 - `src/main.rs`: the whole app (Ratatui + crossterm). Keep it one file until it clearly hurts.
 - `src/tests.rs`: its tests.
+- `grepvine.yazi/`: the yazi plugin (Lua). It runs grepvine with stdout piped and goes to the printed path, so it depends on that and on exit code 130. `ya pkg` needs its `LICENSE`, `README.md` and `main.lua` to exist. Written for yazi 26.9.1; later versions may break it: in yazi's development version (December 2026), the bundled `fzf.lua`, which does the same job, uses `cx.tab` for `cx.active`, `fs.stat` for `fs.cha` and `spec.is_regular` for `spec.is_virtual`. Compare with that file when it breaks.
 - `plans/`: roadmap and the old `ff` shell function.
 - `README.md`: user-facing docs (install, flags, keys, settings), `docs/screenshot.png`. Update it with every user-visible change.
 

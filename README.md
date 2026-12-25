@@ -78,6 +78,10 @@ Enter (or a double-click) opens the selected file in its default app (`open` on 
 
 Ctrl-V opens the selected file in your editor (`$VISUAL`, else `$EDITOR`, else `vi`) at the match the preview's border counts as current, so Shift-↓ to a match, then Ctrl-V. grepvine passes the line as `FILE:LINE` to fresh, Helix, Sublime Text and Zed, as `-g FILE:LINE` to VS Code and Cursor, and as `+LINE` to the rest (vi, Vim, Neovim, nano, Emacs, micro, …). A terminal editor takes over the window; grepvine comes back when you quit it.
 
+## In yazi
+
+A plugin for the file manager [yazi](https://yazi-rs.github.io) opens grepvine in the current folder; Enter then takes yazi to the selected file or into the selected folder. Install it with `ya pkg add lhdjung/grepvine:grepvine`, then add the keys from [its README](https://github.com/lhdjung/grepvine/tree/master/grepvine.yazi).
+
 ## Keys
 
 | Key | |

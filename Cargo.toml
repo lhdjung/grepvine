@@ -9,7 +9,7 @@ repository = "https://github.com/lhdjung/grepvine"
 readme = "README.md"
 keywords = ["search", "tui", "ripgrep", "pdf", "grep"]
 categories = ["command-line-utilities", "text-processing"]
-exclude = [".github/", "AGENTS.md", "CLAUDE.md", "plans/"]
+exclude = [".github/", "AGENTS.md", "CLAUDE.md", "grepvine.yazi/", "plans/"]
 
 [dependencies]
 libc = "0.2.191"
