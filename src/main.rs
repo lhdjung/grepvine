@@ -12,14 +12,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    Clear as ClearScreen, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear as ClearScreen, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode,
 };
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
@@ -27,7 +29,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Clear, HighlightSpacing, List, ListItem, ListState, Padding, Paragraph,
 };
-use ratatui::backend::CrosstermBackend;
 use ratatui::{Frame, Terminal};
 use regex::{Regex, RegexBuilder};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -83,11 +84,11 @@ Keys: https://github.com/lhdjung/grepvine#keys";
 #[derive(Clone, Copy)]
 struct Theme {
     name: &'static str,
-    accent: Color,    // prompt, active mode, selection bar, brand
-    hit: Color,       // matches: matching names, line numbers of hit lines
+    accent: Color,        // prompt, active mode, selection bar, brand
+    hit: Color,           // matches: matching names, line numbers of hit lines
     mark: (Color, Color), // hit highlights in the preview: (text, background)
-    title: Color,     // title pill background
-    title_fg: Color,  // title pill text
+    title: Color,         // title pill background
+    title_fg: Color,      // title pill text
     border: Color,
     secondary: Color, // secondary text
     muted: Color,     // directories, line numbers
@@ -176,12 +177,24 @@ const RED: Color = rgb(0xFF6B6B); // errors
 fn to_256(c: Color) -> Color {
     let Color::Rgb(r, g, b) = c else { return c };
     const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
-    let q = |v: u8| if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 };
+    let q = |v: u8| {
+        if v < 48 {
+            0
+        } else if v < 115 {
+            1
+        } else {
+            (v - 35) / 40
+        }
+    };
     let (qr, qg, qb) = (q(r), q(g), q(b));
     let dist = |(x, y, z): (i32, i32, i32)| {
         (x - r as i32).pow(2) + (y - g as i32).pow(2) + (z - b as i32).pow(2)
     };
-    let cube = (LEVELS[qr as usize], LEVELS[qg as usize], LEVELS[qb as usize]);
+    let cube = (
+        LEVELS[qr as usize],
+        LEVELS[qg as usize],
+        LEVELS[qb as usize],
+    );
     let grey = ((r as i32 + g as i32 + b as i32) / 3 - 3).clamp(0, 230) / 10; // levels 8, 18, …, 238
     let level = 8 + 10 * grey;
     if dist((level, level, level)) < dist(cube) {
@@ -249,7 +262,14 @@ enum Sort {
     Size,
 }
 
-const SORTS: [Sort; 6] = [Sort::Hits, Sort::Name, Sort::Path, Sort::Type, Sort::Modified, Sort::Size];
+const SORTS: [Sort; 6] = [
+    Sort::Hits,
+    Sort::Name,
+    Sort::Path,
+    Sort::Type,
+    Sort::Modified,
+    Sort::Size,
+];
 
 impl Sort {
     fn label(self) -> &'static str {
@@ -298,9 +318,18 @@ mod results {
     impl Results {
         /// Unsorted and unfiltered: every file is a row, in this order.
         pub fn new(files: Vec<FileHit>) -> Self {
-            let index = files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+            let index = files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f.path.clone(), i))
+                .collect();
             let order: Vec<usize> = (0..files.len()).collect();
-            Results { files, index, view: order.clone(), order }
+            Results {
+                files,
+                index,
+                view: order.clone(),
+                order,
+            }
         }
 
         /// All of them, whether they pass the filter or not, in arrival order.
@@ -360,11 +389,19 @@ mod results {
                 Sort::Hits => by(|a, b| b.hits.cmp(&a.hits)),
                 Sort::Modified => by(|a, b| b.modified.cmp(&a.modified)),
                 Sort::Size => by(|a, b| b.size.cmp(&a.size)),
-                Sort::Name => order.sort_by_cached_key(|&i| (basename(&files[i].path).to_lowercase(), &files[i].path)),
-                Sort::Path => order.sort_by_cached_key(|&i| (files[i].path.to_lowercase(), &files[i].path)),
+                Sort::Name => order.sort_by_cached_key(|&i| {
+                    (basename(&files[i].path).to_lowercase(), &files[i].path)
+                }),
+                Sort::Path => {
+                    order.sort_by_cached_key(|&i| (files[i].path.to_lowercase(), &files[i].path))
+                }
                 Sort::Type => order.sort_by_cached_key(|&i| {
                     let f = &files[i];
-                    let ext = if f.dir { String::new() } else { extension(&f.path) };
+                    let ext = if f.dir {
+                        String::new()
+                    } else {
+                        extension(&f.path)
+                    };
                     (!f.dir, ext, basename(&f.path).to_lowercase(), &f.path)
                 }),
             }
@@ -375,7 +412,12 @@ mod results {
 
         /// Rebuilds the rows: the files that pass, in sort order.
         pub fn filter(&mut self, pass: impl Fn(&FileHit) -> bool) {
-            self.view = self.order.iter().copied().filter(|&i| pass(&self.files[i])).collect();
+            self.view = self
+                .order
+                .iter()
+                .copied()
+                .filter(|&i| pass(&self.files[i]))
+                .collect();
         }
     }
 }
@@ -422,7 +464,10 @@ static GROUPS: [AtomicI32; 8] = [const { AtomicI32::new(0) }; 8];
 impl Group {
     fn new(child: Child) -> Self {
         let pid = child.id() as i32;
-        let _ = GROUPS.iter().find(|s| s.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        let _ = GROUPS.iter().find(|s| {
+            s.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        });
         Group(child)
     }
 }
@@ -432,7 +477,10 @@ impl Drop for Group {
         let pid = self.0.id() as i32;
         unsafe { libc::kill(-pid, libc::SIGKILL) };
         // Unregistered only now, before the pid is reaped and could be reused.
-        let _ = GROUPS.iter().find(|s| s.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        let _ = GROUPS.iter().find(|s| {
+            s.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        });
         // Reaped in a thread: a child stuck in I/O (a network share, a disk spinning up) can take
         // a while to die, and typing mustn't wait for it.
         thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
@@ -652,7 +700,10 @@ impl App {
 
     /// Clears an expired note; true if it did (the footer needs a redraw).
     fn expire_message(&mut self) -> bool {
-        let expired = self.message.as_ref().is_some_and(|m| m.2.is_some_and(|t| t.elapsed() >= MESSAGE_TIME));
+        let expired = self
+            .message
+            .as_ref()
+            .is_some_and(|m| m.2.is_some_and(|t| t.elapsed() >= MESSAGE_TIME));
         if expired {
             self.message = None;
         }
@@ -703,7 +754,12 @@ impl App {
 
     /// Everything the results depend on besides the mode; the cache is keyed by it.
     fn search_key(&self) -> String {
-        format!("{}\0{}\0{:?}", self.query.text, self.globs.text, (self.all, self.case, self.word, self.fixed))
+        format!(
+            "{}\0{}\0{:?}",
+            self.query.text,
+            self.globs.text,
+            (self.all, self.case, self.word, self.fixed)
+        )
     }
 
     /// Starts the processes (or threads) of a search; `pending` counts them.
@@ -739,10 +795,16 @@ impl App {
             // Browsing lists the files, not the folders they're in.
             let mut seen = HashSet::new();
             let mut matches = move |path: &str| match &re {
-                Some(re) => name_matches(re, folders, path, &mut seen).into_iter().map(|p| found(p, 0, true)).collect(),
+                Some(re) => name_matches(re, folders, path, &mut seen)
+                    .into_iter()
+                    .map(|p| found(p, 0, true))
+                    .collect(),
                 None => vec![found(path.to_string(), 0, false)],
             };
-            let listing = self.listing.as_ref().filter(|(t, _)| t.elapsed() < LISTING_TTL);
+            let listing = self
+                .listing
+                .as_ref()
+                .filter(|(t, _)| t.elapsed() < LISTING_TTL);
             if let Some((_, list)) = listing {
                 self.filter_listing(id, list.clone(), matches);
                 threads += 1;
@@ -771,8 +833,16 @@ impl App {
         let query = &self.query.text;
         // A trailing / limits name search to folders (an escaped \/ is just a slash).
         let folders = query.ends_with('/') && !query.ends_with("\\/");
-        let query = if folders { &query[..query.len() - 1] } else { query };
-        let query = if self.fixed { regex::escape(query) } else { query.to_string() };
+        let query = if folders {
+            &query[..query.len() - 1]
+        } else {
+            query
+        };
+        let query = if self.fixed {
+            regex::escape(query)
+        } else {
+            query.to_string()
+        };
         (folders, name_regex(&query, self.case, self.word))
     }
 
@@ -784,8 +854,13 @@ impl App {
         if self.all || !self.mode.names() || self.query.text.is_empty() {
             return;
         }
-        let (folders, Ok(re)) = self.name_query() else { return };
-        self.names = (0, self.results.files().iter().filter(|f| f.name_match).count());
+        let (folders, Ok(re)) = self.name_query() else {
+            return;
+        };
+        self.names = (
+            0,
+            self.results.files().iter().filter(|f| f.name_match).count(),
+        );
         self.skipped_id = self.new_id();
         let mut cmd = self.command("rg");
         cmd.args(ALL_FILES).arg("--files");
@@ -804,7 +879,12 @@ impl App {
     }
 
     /// Name search over a cached listing, in a thread that stops once a newer search starts.
-    fn filter_listing(&self, id: u64, list: Arc<Vec<String>>, mut matches: impl FnMut(&str) -> Vec<Msg> + Send + 'static) {
+    fn filter_listing(
+        &self,
+        id: u64,
+        list: Arc<Vec<String>>,
+        mut matches: impl FnMut(&str) -> Vec<Msg> + Send + 'static,
+    ) {
         let (tx, current) = (self.tx.clone(), self.current.clone());
         thread::spawn(move || {
             for path in list.iter() {
@@ -837,7 +917,11 @@ impl App {
     /// How rga matches the query: case, whole words, plain text. Explicit both ways, so a
     /// ripgrep config with --smart-case doesn't change it.
     fn match_args(&self) -> Vec<&'static str> {
-        let mut args = vec![if self.case { "--case-sensitive" } else { "--ignore-case" }];
+        let mut args = vec![if self.case {
+            "--case-sensitive"
+        } else {
+            "--ignore-case"
+        }];
         if self.word {
             args.push("--word-regexp");
         }
@@ -893,7 +977,9 @@ impl App {
             // prints raw bytes). ponytail: so non-UTF-8 file names aren't found by name; that
             // needs byte paths throughout.
             for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
-                let Ok(line) = std::str::from_utf8(&line) else { continue };
+                let Ok(line) = std::str::from_utf8(&line) else {
+                    continue;
+                };
                 for msg in parse(line) {
                     let done = matches!(msg, Msg::Done);
                     if tx.send((id, msg)).is_err() || done {
@@ -913,7 +999,11 @@ impl App {
             self.preview_path = self.selected().map(|f| f.path.clone());
             self.preview_due = Some(Instant::now());
         }
-        let wait = if self.touched || self.pending == 0 { PREVIEW_DEBOUNCE } else { PREVIEW_SETTLE };
+        let wait = if self.touched || self.pending == 0 {
+            PREVIEW_DEBOUNCE
+        } else {
+            PREVIEW_SETTLE
+        };
         let due = self.preview_due.is_some_and(|t| t.elapsed() >= wait);
         if due {
             self.start_preview();
@@ -925,7 +1015,8 @@ impl App {
         self.preview_due = None;
         self.preview_proc = None;
         self.preview_id = self.new_id();
-        self.preview_current.store(self.preview_id, Ordering::Relaxed);
+        self.preview_current
+            .store(self.preview_id, Ordering::Relaxed);
         self.preview_error = None;
         self.preview.clear();
         self.preview_scroll = 0;
@@ -947,7 +1038,11 @@ impl App {
                     return vec![Msg::Info(format!("{PREVIEW_MAX_FILES}+ files")), Msg::Done];
                 }
                 let text = file.strip_prefix(&prefix).unwrap_or(file).to_string();
-                vec![Msg::Preview(PreviewLine { number: Some(n), text, hits: vec![] })]
+                vec![Msg::Preview(PreviewLine {
+                    number: Some(n),
+                    text,
+                    hits: vec![],
+                })]
             });
             self.preview_loading = self.preview_proc.is_some();
             return;
@@ -1029,7 +1124,10 @@ impl App {
         if self.pending == 0
             && let Some(walk) = self.walk.take()
         {
-            self.listing = Some((Instant::now(), Arc::new(std::mem::take(&mut *walk.lock().unwrap()))));
+            self.listing = Some((
+                Instant::now(),
+                Arc::new(std::mem::take(&mut *walk.lock().unwrap())),
+            ));
         }
         if finished {
             self.count_skipped();
@@ -1040,7 +1138,11 @@ impl App {
         if self.pending == 0
             && let Some(e) = self.search_error.take()
         {
-            self.error(if self.unread.is_empty() { e } else { format!("{e} · ^x lists them") });
+            self.error(if self.unread.is_empty() {
+                e
+            } else {
+                format!("{e} · ^x lists them")
+            });
             changed = true;
         }
         // New results are appended unsorted. With many results a full sort per frame would make
@@ -1061,7 +1163,11 @@ impl App {
     /// Applies the sort order. The selection stays on its file if the user moved it, else on top.
     fn sort_files(&mut self) {
         let start = Instant::now();
-        let keep = if self.touched { self.selected().map(|f| f.path.clone()) } else { None };
+        let keep = if self.touched {
+            self.selected().map(|f| f.path.clone())
+        } else {
+            None
+        };
         self.results.sort(self.sort, self.reverse);
         self.rebuild_view(keep);
         (self.unsorted, self.sorted_at, self.sort_cost) = (false, Instant::now(), start.elapsed());
@@ -1073,7 +1179,8 @@ impl App {
         let filter = &self.filter.text;
         self.results.filter(|f| passes_filter(filter, f));
         let at = keep.and_then(|p| self.results.row_of(&p)).unwrap_or(0);
-        self.list.select((self.results.rows().len() > 0).then_some(at));
+        self.list
+            .select((self.results.rows().len() > 0).then_some(at));
     }
 
     fn toggle_all(&mut self) {
@@ -1101,9 +1208,15 @@ impl App {
 
     fn move_selection(&mut self, down: bool) {
         self.touched = true;
-        let Some(last) = self.results.rows().len().checked_sub(1) else { return };
+        let Some(last) = self.results.rows().len().checked_sub(1) else {
+            return;
+        };
         let i = self.list.selected().unwrap_or(0);
-        self.list.select(Some(if down { (i + 1).min(last) } else { i.saturating_sub(1) }));
+        self.list.select(Some(if down {
+            (i + 1).min(last)
+        } else {
+            i.saturating_sub(1)
+        }));
     }
 
     /// Alt-↑/↓, the wheel over the list: scrolls it by `n` rows. The selection stays on its file
@@ -1111,7 +1224,11 @@ impl App {
     fn scroll_list(&mut self, down: bool, n: usize) {
         let height = self.list_inner.height as usize;
         let offset = self.list.offset();
-        let offset = if down { (offset + n).min(self.results.rows().len().saturating_sub(height)) } else { offset.saturating_sub(n) };
+        let offset = if down {
+            (offset + n).min(self.results.rows().len().saturating_sub(height))
+        } else {
+            offset.saturating_sub(n)
+        };
         *self.list.offset_mut() = offset;
         if let Some(sel) = self.list.selected() {
             let kept = sel.clamp(offset, (offset + height).saturating_sub(1));
@@ -1138,9 +1255,17 @@ impl App {
 
     fn set_mode(&mut self, mode: Mode) {
         if self.pending == 0 && !self.stopped && self.key == self.search_key() {
-            let selected = self.touched.then(|| self.selected().map(|f| f.path.clone())).flatten();
+            let selected = self
+                .touched
+                .then(|| self.selected().map(|f| f.path.clone()))
+                .flatten();
             let files = self.results.take();
-            self.cache[self.mode as usize] = Some(Cached { key: self.key.clone(), query: self.searched.clone(), files, selected });
+            self.cache[self.mode as usize] = Some(Cached {
+                key: self.key.clone(),
+                query: self.searched.clone(),
+                files,
+                selected,
+            });
             self.clear_results();
         }
         self.mode = mode;
@@ -1161,7 +1286,8 @@ impl App {
         (self.searched, self.searched_args) = self.searching.clone();
         self.results = Results::new(c.files); // unfiltered for now, so `selected` finds it
         self.touched = c.selected.is_some();
-        self.list.select(c.selected.and_then(|p| self.results.row_of(&p)));
+        self.list
+            .select(c.selected.and_then(|p| self.results.row_of(&p)));
         self.sort_files(); // the sort order or the filter may have changed meanwhile
         self.preview_path = self.selected().map(|f| f.path.clone());
         self.start_preview();
@@ -1206,7 +1332,10 @@ impl App {
     fn edited(&mut self) {
         match self.focus {
             Focus::Filter => {
-                let keep = self.touched.then(|| self.selected().map(|f| f.path.clone())).flatten();
+                let keep = self
+                    .touched
+                    .then(|| self.selected().map(|f| f.path.clone()))
+                    .flatten();
                 self.rebuild_view(keep);
             }
             Focus::Globs => {
@@ -1230,7 +1359,11 @@ impl App {
     /// Ctrl-F / Ctrl-G: focus the list filter or the file patterns, or go back to the query
     /// (what's in the field stays applied).
     fn toggle_focus(&mut self, field: Focus) {
-        self.focus = if self.focus == field { Focus::Query } else { field };
+        self.focus = if self.focus == field {
+            Focus::Query
+        } else {
+            field
+        };
     }
 
     /// Esc in the filter or the file patterns: clear it and go back to the query.
@@ -1246,9 +1379,24 @@ impl App {
     /// query as plain text (rg's -s, -w, -F), or not, and search again.
     fn toggle_match(&mut self, button: Button) {
         let (on, word, yes, no) = match button {
-            Button::Case => (&mut self.case, "case", "matching case · ^o c", "ignoring case · ^o c"),
-            Button::Word => (&mut self.word, "word", "matching whole words only · ^o w", "matching parts of words too · ^o w"),
-            Button::Fixed => (&mut self.fixed, "plain", "matching the query as plain text · ^o r", "matching the query as a regex · ^o r"),
+            Button::Case => (
+                &mut self.case,
+                "case",
+                "matching case · ^o c",
+                "ignoring case · ^o c",
+            ),
+            Button::Word => (
+                &mut self.word,
+                "word",
+                "matching whole words only · ^o w",
+                "matching parts of words too · ^o w",
+            ),
+            Button::Fixed => (
+                &mut self.fixed,
+                "plain",
+                "matching the query as plain text · ^o r",
+                "matching the query as a regex · ^o r",
+            ),
             _ => return,
         };
         *on = !*on;
@@ -1262,7 +1410,10 @@ impl App {
     fn jump_to_hit(&mut self, down: bool) {
         let width = self.preview_area.width.saturating_sub(2); // inside the borders
         let rows = self.preview_rows(width as usize);
-        let targets: Vec<_> = (0..rows.len()).filter(|&i| rows[i].1.is_some()).map(|i| i.saturating_sub(HIT_MARGIN)).collect();
+        let targets: Vec<_> = (0..rows.len())
+            .filter(|&i| rows[i].1.is_some())
+            .map(|i| i.saturating_sub(HIT_MARGIN))
+            .collect();
         let now = self.preview_scroll as usize;
         let target = if down {
             targets.into_iter().find(|&t| t > now)
@@ -1282,7 +1433,11 @@ impl App {
             return;
         }
         let target = obsidian_url(Path::new(&path)).unwrap_or_else(|| as_arg(&path));
-        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
         let spawned = Command::new(opener)
             .arg(&target)
             .stdin(Stdio::null())
@@ -1292,7 +1447,11 @@ impl App {
         match spawned {
             Ok(mut child) => {
                 thread::spawn(move || child.wait()); // reap it without blocking the UI
-                let via = if target.starts_with("obsidian:") { " in Obsidian" } else { "" };
+                let via = if target.starts_with("obsidian:") {
+                    " in Obsidian"
+                } else {
+                    ""
+                };
                 self.notify(format!("opened {}{via}", basename(&path)));
             }
             Err(e) => self.error(format!("failed to run {opener}: {e}")),
@@ -1302,14 +1461,22 @@ impl App {
     /// Ctrl-V: open the selected file in the editor, at the hit line the preview counts as
     /// current (its border's "3/9"). The main loop runs it, as it needs the terminal.
     fn edit_selected(&mut self) {
-        let Some(path) = self.selected().map(|f| f.path.clone()) else { return };
+        let Some(path) = self.selected().map(|f| f.path.clone()) else {
+            return;
+        };
         // Only once this file's preview has started: before that it shows the last one.
         let ours = self.preview_due.is_none() && self.preview_path.as_ref() == Some(&path);
         let width = self.preview_area.width.saturating_sub(2) as usize;
         let rows: &[_] = if ours { self.preview_rows(width) } else { &[] };
-        let hits: Vec<(usize, u64)> = rows.iter().enumerate().filter_map(|(i, r)| Some((i, r.1?))).collect();
+        let hits: Vec<(usize, u64)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| Some((i, r.1?)))
+            .collect();
         let rows: Vec<usize> = hits.iter().map(|h| h.0).collect();
-        let line = hits.get(current_hit(&rows, self.preview_scroll as usize)).map(|h| h.1);
+        let line = hits
+            .get(current_hit(&rows, self.preview_scroll as usize))
+            .map(|h| h.1);
         self.editing = Some((path, line));
     }
 
@@ -1380,7 +1547,11 @@ impl App {
             KeyCode::Char('o') if ctrl => self.choosing = true,
             KeyCode::Char('l') if ctrl => self.redraw = true,
             // Like fzf and the shell: Ctrl-D on an empty query quits, else it deletes forward.
-            KeyCode::Char('d') if ctrl && self.focus == Focus::Query && self.query.text.is_empty() => return true,
+            KeyCode::Char('d')
+                if ctrl && self.focus == Focus::Query && self.query.text.is_empty() =>
+            {
+                return true;
+            }
             KeyCode::Char('f') if ctrl => self.toggle_focus(Focus::Filter),
             KeyCode::Char('g') if ctrl => self.toggle_focus(Focus::Globs),
             KeyCode::Char('r') if ctrl => {
@@ -1407,8 +1578,12 @@ impl App {
         }
         if self.show_unread {
             match m.kind {
-                MouseEventKind::ScrollDown => self.unread_scroll = self.unread_scroll.saturating_add(3),
-                MouseEventKind::ScrollUp => self.unread_scroll = self.unread_scroll.saturating_sub(3),
+                MouseEventKind::ScrollDown => {
+                    self.unread_scroll = self.unread_scroll.saturating_add(3)
+                }
+                MouseEventKind::ScrollUp => {
+                    self.unread_scroll = self.unread_scroll.saturating_sub(3)
+                }
                 MouseEventKind::Down(_) => self.show_unread = false,
                 _ => {}
             }
@@ -1422,7 +1597,9 @@ impl App {
                     self.dragging = true;
                 } else if self.sort_rect.contains(pos) {
                     self.cycle_sort();
-                } else if let Some(&(_, button)) = self.buttons.iter().find(|(r, _)| r.contains(pos)) {
+                } else if let Some(&(_, button)) =
+                    self.buttons.iter().find(|(r, _)| r.contains(pos))
+                {
                     match button {
                         Button::Mode(mode) if mode != self.mode => self.switch_mode(mode),
                         Button::Mode(_) => {}
@@ -1437,8 +1614,15 @@ impl App {
                         self.list.select(Some(i));
                         self.touched = true;
                         let path = self.selected().map(|f| f.path.clone()).unwrap_or_default();
-                        let double = self.last_click.as_ref().is_some_and(|(t, p)| *p == path && t.elapsed() < DOUBLE_CLICK);
-                        self.last_click = if double { None } else { Some((Instant::now(), path)) };
+                        let double = self
+                            .last_click
+                            .as_ref()
+                            .is_some_and(|(t, p)| *p == path && t.elapsed() < DOUBLE_CLICK);
+                        self.last_click = if double {
+                            None
+                        } else {
+                            Some((Instant::now(), path))
+                        };
                         if double {
                             self.open_selected();
                         }
@@ -1467,9 +1651,12 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
-        let [input, body, footer] =
-            Layout::vertical([Constraint::Length(3), Constraint::Min(0), Constraint::Length(1)])
-                .areas(frame.area());
+        let [input, body, footer] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
         let [list_area, preview_area] =
             Layout::horizontal([Constraint::Percentage(self.split), Constraint::Fill(1)])
                 .areas(body);
@@ -1491,9 +1678,21 @@ impl App {
     fn draw_search(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
         let bad = self.query_error.is_some();
-        let globs = self.field_title("^g", "files", &self.globs, self.focus == Focus::Globs, self.glob_error.is_some());
+        let globs = self.field_title(
+            "^g",
+            "files",
+            &self.globs,
+            self.focus == Focus::Globs,
+            self.glob_error.is_some(),
+        );
         let globs_w = globs.width() as u16;
-        let hint = self.field_hint("^g", self.focus == Focus::Globs, &self.globs, area.width, globs_w);
+        let hint = self.field_hint(
+            "^g",
+            self.focus == Focus::Globs,
+            &self.globs,
+            area.width,
+            globs_w,
+        );
         let block = panel(if bad { RED } else { t.border })
             .title(pill("grepvine", INK, t.accent))
             .title_bottom(globs)
@@ -1501,11 +1700,21 @@ impl App {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let example = "e.g. *.pdf !old/".fg(t.muted).italic();
-        draw_field(frame, area, globs_w, hint, &self.globs, self.focus == Focus::Globs, example);
+        draw_field(
+            frame,
+            area,
+            globs_w,
+            hint,
+            &self.globs,
+            self.focus == Focus::Globs,
+            example,
+        );
 
         // The menu on the right, as roomy as the query allows (see QUERY_ROOM).
         let avail = inner.width.saturating_sub(2); // right of the prompt
-        let width = |menu: &[(Span, Option<Button>)]| menu.iter().map(|(s, _)| s.width() as u16).sum::<u16>() + 2;
+        let width = |menu: &[(Span, Option<Button>)]| {
+            menu.iter().map(|(s, _)| s.width() as u16).sum::<u16>() + 2
+        };
         let mut menus: Vec<_> = (0..5).map(|level| self.search_menu(level)).collect();
         let fit = |room: u16| menus.iter().position(|m| width(m) + room <= avail);
         let menu = match fit(QUERY_ROOM.0).or_else(|| fit(QUERY_ROOM.1)) {
@@ -1513,9 +1722,20 @@ impl App {
             None => Vec::new(),
         };
         let menu_w = if menu.is_empty() { 0 } else { width(&menu) };
-        let prompt_area = Rect { width: inner.width.min(2), ..inner };
-        let query_area = Rect { x: inner.x + 2, width: avail - menu_w, ..inner };
-        let menu_area = Rect { x: query_area.right() + 2, width: menu_w.saturating_sub(2), ..inner };
+        let prompt_area = Rect {
+            width: inner.width.min(2),
+            ..inner
+        };
+        let query_area = Rect {
+            x: inner.x + 2,
+            width: avail - menu_w,
+            ..inner
+        };
+        let menu_area = Rect {
+            x: query_area.right() + 2,
+            width: menu_w.saturating_sub(2),
+            ..inner
+        };
         let (mut x, mut spans) = (menu_area.x, Vec::new());
         self.buttons.clear();
         for (span, button) in menu {
@@ -1528,13 +1748,19 @@ impl App {
         }
         frame.render_widget(Line::from(spans), menu_area);
 
-        frame.render_widget("❯ ".fg(if bad { RED } else { t.accent }).bold(), prompt_area);
+        frame.render_widget(
+            "❯ ".fg(if bad { RED } else { t.accent }).bold(),
+            prompt_area,
+        );
         if self.query.text.is_empty() {
             frame.render_widget("type to search…".fg(t.muted).italic(), query_area);
         }
         let col = self.query.text[..self.query.cursor].width() as u16;
         let scroll = col.saturating_sub(query_area.width.saturating_sub(1));
-        frame.render_widget(Paragraph::new(self.query.text.as_str()).scroll((0, scroll)), query_area);
+        frame.render_widget(
+            Paragraph::new(self.query.text.as_str()).scroll((0, scroll)),
+            query_area,
+        );
         if self.focus == Focus::Query {
             frame.set_cursor_position((query_area.x + col - scroll, query_area.y));
         }
@@ -1546,13 +1772,22 @@ impl App {
     /// is open, each toggle shows its letter, at any level, and from level 2 on the modes go instead.
     fn search_menu(&self, level: usize) -> Vec<(Span<'static>, Option<Button>)> {
         let t = THEMES[self.theme];
-        let pill = |text: String, lit: bool| if lit { text.fg(INK).bg(t.accent).bold() } else { text.fg(t.secondary) };
+        let pill = |text: String, lit: bool| {
+            if lit {
+                text.fg(INK).bg(t.accent).bold()
+            } else {
+                text.fg(t.secondary)
+            }
+        };
         let key = |k: &'static str| (k.fg(t.accent).bold(), None);
         let gap = |n: usize| (" ".repeat(n).into(), None);
         let mut menu = Vec::new();
         if !(self.choosing && level >= 2) {
             for m in MODES {
-                menu.push((pill(format!(" {} ", m.label()), m == self.mode), Some(Button::Mode(m))));
+                menu.push((
+                    pill(format!(" {} ", m.label()), m == self.mode),
+                    Some(Button::Mode(m)),
+                ));
                 menu.push(gap(1));
             }
         }
@@ -1563,20 +1798,41 @@ impl App {
         }
         // As in editors' search boxes: match case, whole words, regex (lit while it is one, the
         // default).
-        let toggles = [(" Aa ", self.case, Button::Case, "c"), (" ab ", self.word, Button::Word, "w"), (" .* ", !self.fixed, Button::Fixed, "r")];
+        let toggles = [
+            (" Aa ", self.case, Button::Case, "c"),
+            (" ab ", self.word, Button::Word, "w"),
+            (" .* ", !self.fixed, Button::Fixed, "r"),
+        ];
         for (label, lit, button, k) in toggles {
             if level == 4 && !lit && button != Button::Fixed && !self.choosing {
                 continue; // off, as by default
             }
             let label = pill(label.into(), lit);
-            menu.push((if button == Button::Word { label.underlined() } else { label }, Some(button)));
+            menu.push((
+                if button == Button::Word {
+                    label.underlined()
+                } else {
+                    label
+                },
+                Some(button),
+            ));
             if self.choosing {
                 menu.extend([gap(1), key(k)]);
             }
-            menu.push(gap(if self.choosing || button == Button::Fixed { 2 } else { 1 }));
+            menu.push(gap(if self.choosing || button == Button::Fixed {
+                2
+            } else {
+                1
+            }));
         }
-        let (mark, what) = (if self.all { '✓' } else { '○' }, if level < 3 { "all files" } else { "all" });
-        menu.push((pill(format!(" {mark} {what} "), self.all), Some(Button::All)));
+        let (mark, what) = (
+            if self.all { '✓' } else { '○' },
+            if level < 3 { "all files" } else { "all" },
+        );
+        menu.push((
+            pill(format!(" {mark} {what} "), self.all),
+            Some(Button::All),
+        ));
         if self.choosing {
             menu.extend([gap(1), key("a")]);
         } else if level == 0 {
@@ -1588,10 +1844,22 @@ impl App {
     fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
         let (n, shown) = (self.results.files().len(), self.results.rows().len());
-        let count = if self.filter.text.is_empty() { String::new() } else { format!("{shown} of ") };
-        let mut title = vec![pill(&format!("{count}{n} result{}", if n == 1 { "" } else { "s" }), t.title_fg, t.title)];
+        let count = if self.filter.text.is_empty() {
+            String::new()
+        } else {
+            format!("{shown} of ")
+        };
+        let mut title = vec![pill(
+            &format!("{count}{n} result{}", if n == 1 { "" } else { "s" }),
+            t.title_fg,
+            t.title,
+        )];
         if self.pending > 0 {
-            title.extend([" searching… ".fg(t.accent).italic(), "^c".fg(t.accent).bold(), " stops".fg(t.muted)]);
+            title.extend([
+                " searching… ".fg(t.accent).italic(),
+                "^c".fg(t.accent).bold(),
+                " stops".fg(t.muted),
+            ]);
         } else if self.stopped {
             title.push(" stopped".fg(t.muted).italic());
         }
@@ -1599,7 +1867,11 @@ impl App {
             Line::from(vec![
                 prefix.fg(t.muted),
                 self.sort.label().fg(t.secondary).bold(),
-                if self.reverse { " rev".fg(t.accent).bold() } else { "".into() },
+                if self.reverse {
+                    " rev".fg(t.accent).bold()
+                } else {
+                    "".into()
+                },
                 " ^s ".fg(t.accent),
             ])
         });
@@ -1607,23 +1879,51 @@ impl App {
         if self.pending == 0 && self.skipped() > 0 {
             // As many words as fit beside the sort order (without "sort").
             let more = [" in ignored or hidden files", " skipped", ""].map(|what| {
-                vec![format!(" +{}", self.skipped()).fg(t.secondary).bold(), what.fg(t.muted), " ^o a".fg(t.accent).bold()]
+                vec![
+                    format!(" +{}", self.skipped()).fg(t.secondary).bold(),
+                    what.fg(t.muted),
+                    " ^o a".fg(t.accent).bold(),
+                ]
             });
             let width = |m: &Vec<Span>| Line::from(m.clone()).width();
-            let room = (area.width as usize).saturating_sub(left + sort.clone().next_back().map_or(0, |l| l.width()));
-            let more = more.iter().find(|m| width(m) <= room).unwrap_or(&more[2]).clone();
+            let room = (area.width as usize)
+                .saturating_sub(left + sort.clone().next_back().map_or(0, |l| l.width()));
+            let more = more
+                .iter()
+                .find(|m| width(m) <= room)
+                .unwrap_or(&more[2])
+                .clone();
             left += width(&more);
             title.extend(more);
         }
         // When the title gets crowded (e.g. a long count + "searching…"), the word "sort" goes
         // first, then the whole sort order: the count matters more.
-        let sort = sort.into_iter().find(|l| left + l.width() <= area.width as usize).unwrap_or_default();
+        let sort = sort
+            .into_iter()
+            .find(|l| left + l.width() <= area.width as usize)
+            .unwrap_or_default();
         let w = sort.width() as u16;
-        self.sort_rect = if w == 0 { Rect::default() } else { Rect::new(area.right().saturating_sub(w + 1), area.y, w, 1) };
+        self.sort_rect = if w == 0 {
+            Rect::default()
+        } else {
+            Rect::new(area.right().saturating_sub(w + 1), area.y, w, 1)
+        };
         // The filter field sits in the bottom border; its text is drawn last (see the end).
-        let filter = self.field_title("^f", "filter", &self.filter, self.focus == Focus::Filter, false);
+        let filter = self.field_title(
+            "^f",
+            "filter",
+            &self.filter,
+            self.focus == Focus::Filter,
+            false,
+        );
         let filter_w = filter.width() as u16;
-        let hint = self.field_hint("^f", self.focus == Focus::Filter, &self.filter, area.width, filter_w);
+        let hint = self.field_hint(
+            "^f",
+            self.focus == Focus::Filter,
+            &self.filter,
+            area.width,
+            filter_w,
+        );
         let block = panel(if self.dragging { t.accent } else { t.border })
             .title(Line::from(title))
             .title(sort.right_aligned())
@@ -1636,20 +1936,43 @@ impl App {
                 Line::from(vec![" Start typing to search".fg(t.secondary)]),
                 Line::from(vec![" everything in this folder.".fg(t.secondary)]),
                 Line::raw(""),
-                Line::from(vec![" End with ".fg(t.muted), "/".fg(t.accent).bold(), " to find folders".fg(t.muted)]),
-                Line::from(vec![" by name, e.g. ".fg(t.muted), "plan/".fg(t.accent).bold()]),
+                Line::from(vec![
+                    " End with ".fg(t.muted),
+                    "/".fg(t.accent).bold(),
+                    " to find folders".fg(t.muted),
+                ]),
+                Line::from(vec![
+                    " by name, e.g. ".fg(t.muted),
+                    "plan/".fg(t.accent).bold(),
+                ]),
                 Line::raw(""),
-                Line::from(vec![" Or press ".fg(t.muted), "^g".fg(t.accent).bold(), " and type ".fg(t.muted), ".pdf".fg(t.accent).bold()]),
+                Line::from(vec![
+                    " Or press ".fg(t.muted),
+                    "^g".fg(t.accent).bold(),
+                    " and type ".fg(t.muted),
+                    ".pdf".fg(t.accent).bold(),
+                ]),
                 Line::from(vec![" to list all PDFs.".fg(t.muted)]),
             ];
             frame.render_widget(Paragraph::new(hint).block(block), area);
         } else if let Some(lines) = self.empty_list_note() {
-            let rows: Vec<_> = lines.iter().flat_map(|l| wrap(l, self.list_inner.width as usize, 1)).collect();
+            let rows: Vec<_> = lines
+                .iter()
+                .flat_map(|l| wrap(l, self.list_inner.width as usize, 1))
+                .collect();
             frame.render_widget(Paragraph::new(rows).block(block), area);
         } else {
             self.draw_rows(frame, block, area);
         }
-        draw_field(frame, area, filter_w, hint, &self.filter, self.focus == Focus::Filter, "".into());
+        draw_field(
+            frame,
+            area,
+            filter_w,
+            hint,
+            &self.filter,
+            self.focus == Focus::Filter,
+            "".into(),
+        );
     }
 
     /// What the list says instead of results: why the query or a file pattern is invalid, or
@@ -1657,8 +1980,14 @@ impl App {
     fn empty_list_note(&self) -> Option<Vec<Line<'static>>> {
         let t = THEMES[self.theme];
         let key = |k: &'static str| k.fg(t.accent).bold();
-        let bad = self.query_error.as_ref().map(|e| ("regex", e, "^o r", " searches for it as plain text."));
-        let bad = bad.or(self.glob_error.as_ref().map(|e| ("file pattern", e, "^g", " edits the file patterns.")));
+        let bad = self
+            .query_error
+            .as_ref()
+            .map(|e| ("regex", e, "^o r", " searches for it as plain text."));
+        let bad = bad.or(self
+            .glob_error
+            .as_ref()
+            .map(|e| ("file pattern", e, "^g", " edits the file patterns.")));
         if let Some((what, why, k, fix)) = bad {
             return Some(vec![
                 Line::raw(""),
@@ -1668,59 +1997,128 @@ impl App {
                 Line::from(vec![" ".into(), key(k), fix.fg(t.muted)]),
             ]);
         }
-        if self.results.rows().len() > 0 || self.pending > 0 || self.search_due.is_some() || self.searched != self.query.text {
+        if self.results.rows().len() > 0
+            || self.pending > 0
+            || self.search_due.is_some()
+            || self.searched != self.query.text
+        {
             return None;
         }
         if !self.results.files().is_empty() {
-            return Some(vec![Line::raw(""), " Nothing passes the filter.".fg(t.secondary).into()]);
+            return Some(vec![
+                Line::raw(""),
+                " Nothing passes the filter.".fg(t.secondary).into(),
+            ]);
         }
         if self.stopped {
-            return Some(vec![Line::raw(""), " Stopped before anything was found.".fg(t.secondary).into()]);
+            return Some(vec![
+                Line::raw(""),
+                " Stopped before anything was found.".fg(t.secondary).into(),
+            ]);
         }
-        let mut lines = vec![Line::raw(""), " No matches.".fg(t.secondary).into(), Line::raw("")];
+        let mut lines = vec![
+            Line::raw(""),
+            " No matches.".fg(t.secondary).into(),
+            Line::raw(""),
+        ];
         let query = !self.query.text.is_empty(); // else it lists files by pattern alone
         if self.case && query {
-            lines.push(Line::from(vec![" ".into(), key("^o c"), " ignores case.".fg(t.muted)]));
+            lines.push(Line::from(vec![
+                " ".into(),
+                key("^o c"),
+                " ignores case.".fg(t.muted),
+            ]));
         }
         if self.word && query {
-            lines.push(Line::from(vec![" ".into(), key("^o w"), " also finds parts of words.".fg(t.muted)]));
+            lines.push(Line::from(vec![
+                " ".into(),
+                key("^o w"),
+                " also finds parts of words.".fg(t.muted),
+            ]));
         }
-        let globs = self.globs.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let globs = self
+            .globs
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if !globs.is_empty() {
-            lines.push(Line::from(vec![" ".into(), key("^g"), " limits the search to ".fg(t.muted), globs.fg(t.secondary).bold(), ".".fg(t.muted)]));
+            lines.push(Line::from(vec![
+                " ".into(),
+                key("^g"),
+                " limits the search to ".fg(t.muted),
+                globs.fg(t.secondary).bold(),
+                ".".fg(t.muted),
+            ]));
         }
         if self.mode != Mode::Both && query {
             let next = format!(" switches to {}.", self.mode.cycle(1).label());
             lines.push(Line::from(vec![" ".into(), key("tab"), next.fg(t.muted)]));
         }
         if !self.all {
-            lines.push(Line::from(vec![" ".into(), key("^o a"), " also searches ignored and hidden files.".fg(t.muted)]));
+            lines.push(Line::from(vec![
+                " ".into(),
+                key("^o a"),
+                " also searches ignored and hidden files.".fg(t.muted),
+            ]));
         }
         Some(lines)
     }
 
     /// The title of a text field in a panel's bottom border (the list filter, the file
     /// patterns): its key while it's empty and unfocused. `draw_field` draws the text.
-    fn field_title(&self, key: &'static str, name: &'static str, input: &Input, focused: bool, bad: bool) -> Line<'static> {
+    fn field_title(
+        &self,
+        key: &'static str,
+        name: &'static str,
+        input: &Input,
+        focused: bool,
+        bad: bool,
+    ) -> Line<'static> {
         let t = THEMES[self.theme];
         if focused || !input.text.is_empty() {
             let (label, prompt) = if bad { (RED, RED) } else { (t.muted, t.accent) };
             Line::from(vec![format!(" {name} ").fg(label), "❯ ".fg(prompt).bold()])
         } else {
-            Line::from(vec![format!(" {key} ").fg(t.accent), format!("{name} ").fg(t.muted)])
+            Line::from(vec![
+                format!(" {key} ").fg(t.accent),
+                format!("{name} ").fg(t.muted),
+            ])
         }
     }
 
     /// Right after a field's text: how to leave the field while it has the cursor,
     /// how to get back into it while it has text. Shorter, then gone, rather than leave its text
     /// under 12 cells (`width`: the panel's, `title_w`: the field title's).
-    fn field_hint(&self, key: &'static str, focused: bool, input: &Input, width: u16, title_w: u16) -> Line<'static> {
+    fn field_hint(
+        &self,
+        key: &'static str,
+        focused: bool,
+        input: &Input,
+        width: u16,
+        title_w: u16,
+    ) -> Line<'static> {
         let t = THEMES[self.theme];
-        let (k, m) = (|s: &'static str| s.fg(t.accent).bold(), |s: &'static str| s.fg(t.muted));
+        let (k, m) = (
+            |s: &'static str| s.fg(t.accent).bold(),
+            |s: &'static str| s.fg(t.muted),
+        );
         let hints = if focused {
             vec![
-                Line::from(vec![" ".into(), k(key), m(" back to query · "), k("esc"), m(" clear ")]),
-                Line::from(vec![" ".into(), k(key), m(" back · "), k("esc"), m(" clear ")]),
+                Line::from(vec![
+                    " ".into(),
+                    k(key),
+                    m(" back to query · "),
+                    k("esc"),
+                    m(" clear "),
+                ]),
+                Line::from(vec![
+                    " ".into(),
+                    k(key),
+                    m(" back · "),
+                    k("esc"),
+                    m(" clear "),
+                ]),
                 Line::from(vec![" ".into(), k(key), m(" back ")]),
             ]
         } else if !input.text.is_empty() {
@@ -1746,7 +2144,16 @@ impl App {
             Sort::Modified => 12, // "Nov 29 14:05"
             // Hit counts: at least 4 wide, wider if a count needs it (keeps the rows aligned).
             // (None while listing files by pattern alone.)
-            _ if self.mode.contents() && !self.searched.is_empty() => self.results.files().iter().map(|f| f.hits).max().unwrap_or(0).to_string().len().max(4),
+            _ if self.mode.contents() && !self.searched.is_empty() => self
+                .results
+                .files()
+                .iter()
+                .map(|f| f.hits)
+                .max()
+                .unwrap_or(0)
+                .to_string()
+                .len()
+                .max(4),
             _ => 0,
         };
         let column = if room >= column + 1 + 16 { column } else { 0 };
@@ -1761,40 +2168,60 @@ impl App {
         }
         let offset = offset.min(shown.saturating_sub(height));
         let end = (offset + height).min(shown);
-        let items = self.results.rows().skip(offset).take(end - offset).zip(offset..).map(|(f, i)| {
-            let (dir, base) = f.path.split_at(f.path.len() - basename(&f.path).len());
-            // The selected row is all in the title pill's text color, which suits its
-            // background (the same in the terminal theme), whatever the palette.
-            let sel = Some(i) == selected;
-            let fg = |c| if sel { t.title_fg } else { c };
-            let mut spans = vec![badge(f), Span::raw(" ")];
-            if column > 0 {
-                spans.push(match self.sort {
-                    Sort::Size => {
-                        let size = if f.dir { String::new() } else { human_size(f.size) };
-                        format!("{size:>column$} ").fg(fg(t.secondary))
-                    }
-                    Sort::Modified => format!("{:>column$} ", short_date(f.modified)).fg(fg(t.secondary)),
-                    _ => {
-                        let hits = if f.hits > 0 { f.hits.to_string() } else { String::new() };
-                        format!("{hits:>column$} ").fg(fg(t.count))
-                    }
+        let items = self
+            .results
+            .rows()
+            .skip(offset)
+            .take(end - offset)
+            .zip(offset..)
+            .map(|(f, i)| {
+                let (dir, base) = f.path.split_at(f.path.len() - basename(&f.path).len());
+                // The selected row is all in the title pill's text color, which suits its
+                // background (the same in the terminal theme), whatever the palette.
+                let sel = Some(i) == selected;
+                let fg = |c| if sel { t.title_fg } else { c };
+                let mut spans = vec![badge(f), Span::raw(" ")];
+                if column > 0 {
+                    spans.push(match self.sort {
+                        Sort::Size => {
+                            let size = if f.dir {
+                                String::new()
+                            } else {
+                                human_size(f.size)
+                            };
+                            format!("{size:>column$} ").fg(fg(t.secondary))
+                        }
+                        Sort::Modified => {
+                            format!("{:>column$} ", short_date(f.modified)).fg(fg(t.secondary))
+                        }
+                        _ => {
+                            let hits = if f.hits > 0 {
+                                f.hits.to_string()
+                            } else {
+                                String::new()
+                            };
+                            format!("{hits:>column$} ").fg(fg(t.count))
+                        }
+                    });
+                }
+                spans.push(fit_dir(dir, base, room).fg(fg(t.muted)));
+                spans.push(match (f.name_match, sel) {
+                    (true, true) => base.fg(t.title_fg).bold().underlined(), // the match color may not show on the bar
+                    (true, false) => base.fg(t.hit).bold(),
+                    (false, true) => base.fg(t.title_fg).bold(),
+                    (false, false) => Span::raw(base),
                 });
-            }
-            spans.push(fit_dir(dir, base, room).fg(fg(t.muted)));
-            spans.push(match (f.name_match, sel) {
-                (true, true) => base.fg(t.title_fg).bold().underlined(), // the match color may not show on the bar
-                (true, false) => base.fg(t.hit).bold(),
-                (false, true) => base.fg(t.title_fg).bold(),
-                (false, false) => Span::raw(base),
+                if f.dir {
+                    spans.push("/".fg(fg(t.muted)));
+                }
+                // Row background as item style (not highlight_style), so the badge keeps its color.
+                let item = ListItem::new(Line::from(spans));
+                if sel {
+                    item.style(Style::new().bg(t.selected))
+                } else {
+                    item
+                }
             });
-            if f.dir {
-                spans.push("/".fg(fg(t.muted)));
-            }
-            // Row background as item style (not highlight_style), so the badge keeps its color.
-            let item = ListItem::new(Line::from(spans));
-            if sel { item.style(Style::new().bg(t.selected)) } else { item }
-        });
         let list = List::new(items)
             .block(block)
             .highlight_symbol(Line::from("┃ ".fg(t.accent)))
@@ -1802,7 +2229,6 @@ impl App {
         let mut visible = ListState::default().with_selected(selected.map(|i| i - offset));
         frame.render_stateful_widget(list, area, &mut visible);
         *self.list.offset_mut() = offset; // used by mouse clicks
-
     }
 
     /// The preview as rows `width` cells wide (wrapped lines go on below the text, not the line
@@ -1826,7 +2252,11 @@ impl App {
             last = l.number;
             let num = format!("{:>5}  ", l.number.map_or(String::new(), |n| n.to_string()));
             let gutter = num.len();
-            let mut spans = vec![if l.hits.is_empty() { num.fg(t.muted) } else { num.fg(t.hit).bold() }];
+            let mut spans = vec![if l.hits.is_empty() {
+                num.fg(t.muted)
+            } else {
+                num.fg(t.hit).bold()
+            }];
             let mut pos = 0;
             for &(a, b) in &l.hits {
                 if let (Some(before), Some(hit)) = (l.text.get(pos..a), l.text.get(a..b)) {
@@ -1837,7 +2267,12 @@ impl App {
             }
             spans.push(Span::raw(l.text.get(pos..).unwrap_or("")));
             let hit = if l.hits.is_empty() { None } else { l.number };
-            lines.extend(wrap(&Line::from(spans), width, gutter).into_iter().enumerate().map(|(i, row)| (row, hit.filter(|_| i == 0))));
+            lines.extend(
+                wrap(&Line::from(spans), width, gutter)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, row)| (row, hit.filter(|_| i == 0))),
+            );
         }
         *done = self.preview.len();
         &self.wrapped.2
@@ -1845,21 +2280,32 @@ impl App {
 
     fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
-        let (width, height) = (area.width.saturating_sub(2) as usize, area.height.saturating_sub(2) as usize);
+        let (width, height) = (
+            area.width.saturating_sub(2) as usize,
+            area.height.saturating_sub(2) as usize,
+        );
         let scroll = self.preview_scroll as usize;
         let rows = self.preview_rows(width);
         let hit_rows: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1.is_some()).collect();
         let scroll = scroll.min(rows.len().saturating_sub(height)); // not past the end
         // Only the rows on screen: drawing them all took as long as wrapping them.
-        let mut lines: Vec<Line> = rows[scroll..(scroll + height).min(rows.len())].iter().map(|r| r.0.clone()).collect();
+        let mut lines: Vec<Line> = rows[scroll..(scroll + height).min(rows.len())]
+            .iter()
+            .map(|r| r.0.clone())
+            .collect();
         if lines.is_empty() && !self.preview_loading && self.selected().is_some() {
-            lines = wrap(&match &self.preview_error {
-                Some(e) => Line::from(e.as_str().fg(RED)),
-                None => Line::from("no text preview".fg(t.secondary).italic()),
-            }, width, 0);
+            lines = wrap(
+                &match &self.preview_error {
+                    Some(e) => Line::from(e.as_str().fg(RED)),
+                    None => Line::from("no text preview".fg(t.secondary).italic()),
+                },
+                width,
+                0,
+            );
         }
         let name = self.selected().map_or("preview", |f| basename(&f.path));
-        let mut block = panel(if self.dragging { t.accent } else { t.border }).title(pill(name, t.title_fg, t.title));
+        let mut block = panel(if self.dragging { t.accent } else { t.border })
+            .title(pill(name, t.title_fg, t.title));
         if self.preview_loading {
             block = block.title(Line::from("loading… ".fg(t.accent).italic()).right_aligned());
         } else if let Some(hits) = self.selected().map(|f| f.hits).filter(|&n| n > 0) {
@@ -1867,13 +2313,26 @@ impl App {
             // Shift-↓/↑ last jumped to) of the hit lines shown, or that rga stopped at the cap.
             let n = hit_rows.len();
             let at = current_hit(&hit_rows, scroll) + 1;
-            let place = if n >= PREVIEW_MAX_MATCHES { format!("first {n} lines") } else { format!("{at}/{n}") };
+            let place = if n >= PREVIEW_MAX_MATCHES {
+                format!("first {n} lines")
+            } else {
+                format!("{at}/{n}")
+            };
             let count = format!("{hits} hit{}", if hits == 1 { "" } else { "s" });
-            let full = Line::from(vec![format!(" {count}").fg(t.count).bold(), " · ".fg(t.muted), place.fg(t.secondary), " ".into()]);
+            let full = Line::from(vec![
+                format!(" {count}").fg(t.count).bold(),
+                " · ".fg(t.muted),
+                place.fg(t.secondary),
+                " ".into(),
+            ]);
             let short = Line::from(vec![format!(" {count} ").fg(t.count).bold()]);
             // Corners, the name pill and a cell of border before each title.
             let fits = |l: &Line| 4 + name.width() + 2 + l.width() <= area.width as usize;
-            let options = if n > 0 { vec![full, short] } else { vec![short] }; // no hit lines (yet)
+            let options = if n > 0 {
+                vec![full, short]
+            } else {
+                vec![short]
+            }; // no hit lines (yet)
             if let Some(l) = options.into_iter().find(fits) {
                 block = block.title(l.right_aligned());
             }
@@ -1885,24 +2344,48 @@ impl App {
     /// The files the search couldn't read, each with why, over the middle of `area`.
     fn draw_unread(&mut self, frame: &mut Frame, area: Rect) {
         let t = THEMES[self.theme];
-        let (w, h) = ((area.width * 4 / 5).max(30).min(area.width), (area.height * 4 / 5).max(6).min(area.height));
-        let popup = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+        let (w, h) = (
+            (area.width * 4 / 5).max(30).min(area.width),
+            (area.height * 4 / 5).max(6).min(area.height),
+        );
+        let popup = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
         let n = self.unread.len();
         let title = format!("couldn't read {n} file{}", if n == 1 { "" } else { "s" });
         let block = panel(t.accent)
             .title(pill(&title, t.title_fg, t.title))
-            .title_bottom(Line::from(vec![" esc ".fg(t.accent).bold(), "close ".fg(t.muted)]))
+            .title_bottom(Line::from(vec![
+                " esc ".fg(t.accent).bold(),
+                "close ".fg(t.muted),
+            ]))
             .padding(Padding::horizontal(1));
         let inner = block.inner(popup);
         let mut rows = Vec::new();
         for (path, why) in &self.unread {
-            rows.extend(wrap(&Line::from(path.as_str().fg(t.secondary).bold()), inner.width as usize, 0));
-            rows.extend(wrap(&Line::from(format!("  {why}").fg(t.muted)), inner.width as usize, 2));
+            rows.extend(wrap(
+                &Line::from(path.as_str().fg(t.secondary).bold()),
+                inner.width as usize,
+                0,
+            ));
+            rows.extend(wrap(
+                &Line::from(format!("  {why}").fg(t.muted)),
+                inner.width as usize,
+                2,
+            ));
         }
         let max = rows.len().saturating_sub(inner.height as usize);
         self.unread_scroll = self.unread_scroll.min(max.try_into().unwrap_or(u16::MAX));
         frame.render_widget(Clear, popup);
-        frame.render_widget(Paragraph::new(rows).block(block).scroll((self.unread_scroll, 0)), popup);
+        frame.render_widget(
+            Paragraph::new(rows)
+                .block(block)
+                .scroll((self.unread_scroll, 0)),
+            popup,
+        );
     }
 
     /// Returns where the message went, if there's one.
@@ -1914,11 +2397,28 @@ impl App {
             Some((text, color, _)) => Line::from(pill(text, INK, *color)),
             None => {
                 let open = if self.print { "choose" } else { "open" };
-                let esc = if self.focus == Focus::Query { "quit" } else { "clear" };
-                let keys = if self.choosing {
-                    vec![("c", "match case"), ("w", "whole words"), ("r", "regex"), ("a", "all files"), ("esc", "cancel")]
+                let esc = if self.focus == Focus::Query {
+                    "quit"
                 } else {
-                    vec![("⏎", open), ("^v", "editor"), ("^g", "files"), ("^f", "filter"), ("⇧↑↓", "next hit"), ("esc", esc)]
+                    "clear"
+                };
+                let keys = if self.choosing {
+                    vec![
+                        ("c", "match case"),
+                        ("w", "whole words"),
+                        ("r", "regex"),
+                        ("a", "all files"),
+                        ("esc", "cancel"),
+                    ]
+                } else {
+                    vec![
+                        ("⏎", open),
+                        ("^v", "editor"),
+                        ("^g", "files"),
+                        ("^f", "filter"),
+                        ("⇧↑↓", "next hit"),
+                        ("esc", esc),
+                    ]
                 };
                 let mut spans = Vec::new();
                 for (i, (key, what)) in keys.into_iter().enumerate() {
@@ -1934,7 +2434,12 @@ impl App {
         // Priority: file name + size/length, then the right side, then the path (cut first).
         let mut info = Vec::new();
         if let Some(f) = self.selected() {
-            info.extend([Span::raw(" "), badge(f), " ".into(), basename(&f.path).bold()]);
+            info.extend([
+                Span::raw(" "),
+                badge(f),
+                " ".into(),
+                basename(&f.path).bold(),
+            ]);
             if f.dir {
                 info.push("/".bold());
             }
@@ -1944,7 +2449,11 @@ impl App {
         }
         let core = Line::from(info.clone()).width();
         let room = area.width as usize;
-        let right_w = if message.is_some() || core + 2 + right.width() <= room { right.width() } else { 0 };
+        let right_w = if message.is_some() || core + 2 + right.width() <= room {
+            right.width()
+        } else {
+            0
+        };
         let [info_area, right_area] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(right_w as u16)])
                 .spacing(2)
@@ -1956,7 +2465,11 @@ impl App {
             info.push(format!("  {}", f.path).fg(t.muted));
         }
         frame.render_widget(Line::from(info), info_area);
-        if message.is_some() { right_area } else { Rect::default() }
+        if message.is_some() {
+            right_area
+        } else {
+            Rect::default()
+        }
     }
 }
 
@@ -1966,7 +2479,11 @@ fn current_hit(hit_rows: &[usize], scroll: usize) -> usize {
     if scroll == 0 {
         return 0;
     }
-    hit_rows.iter().filter(|&&i| i.saturating_sub(HIT_MARGIN) <= scroll).count().saturating_sub(1)
+    hit_rows
+        .iter()
+        .filter(|&&i| i.saturating_sub(HIT_MARGIN) <= scroll)
+        .count()
+        .saturating_sub(1)
 }
 
 /// A one-line text field (the query, the list filter). `cursor` is a byte offset that always
@@ -1979,7 +2496,10 @@ struct Input {
 
 impl Input {
     fn new(text: String) -> Self {
-        Input { cursor: text.len(), text }
+        Input {
+            cursor: text.len(),
+            text,
+        }
     }
 
     fn insert(&mut self, c: char) {
@@ -1995,11 +2515,17 @@ impl Input {
     }
 
     fn prev_char(&self) -> usize {
-        self.text[..self.cursor].chars().next_back().map_or(0, char::len_utf8)
+        self.text[..self.cursor]
+            .chars()
+            .next_back()
+            .map_or(0, char::len_utf8)
     }
 
     fn next_char(&self) -> usize {
-        self.text[self.cursor..].chars().next().map_or(0, char::len_utf8)
+        self.text[self.cursor..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8)
     }
 
     /// Handles an editing key. True if the text changed. Every edit inserts or deletes, so a
@@ -2009,7 +2535,9 @@ impl Input {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         // Cmd arrives only from terminals speaking the kitty keyboard protocol; most macOS
         // terminals instead send the shell keys below (Ghostty: ⌘⌫ → Ctrl-U, ⌥← → Esc b).
-        let cmd = key.modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::META);
+        let cmd = key
+            .modifiers
+            .intersects(KeyModifiers::SUPER | KeyModifiers::META);
         // Word-wise: Option on macOS, Ctrl on Linux; either works everywhere.
         let word = alt || ctrl;
         let (at, len) = (self.cursor, self.text.len());
@@ -2086,7 +2614,15 @@ fn panel<'a>(border: Color) -> Block<'a> {
 /// The text of a field in the bottom border of `area`, after its title (`title_w` cells, see
 /// `App::field_title`) and followed by its hint (`App::field_hint`), leaving a cell of border
 /// before the corner; scrolls like the query. `example` shows while it's empty and focused.
-fn draw_field(frame: &mut Frame, area: Rect, title_w: u16, hint: Line, input: &Input, focused: bool, example: Span) {
+fn draw_field(
+    frame: &mut Frame,
+    area: Rect,
+    title_w: u16,
+    hint: Line,
+    input: &Input,
+    focused: bool,
+    example: Span,
+) {
     if !focused && input.text.is_empty() {
         return;
     }
@@ -2096,10 +2632,17 @@ fn draw_field(frame: &mut Frame, area: Rect, title_w: u16, hint: Line, input: &I
     let col = input.text[..input.cursor].width() as u16;
     let scroll = col.saturating_sub(room.saturating_sub(1));
     let y = area.bottom().saturating_sub(1);
-    let text = if input.text.is_empty() { example } else { Span::raw(input.text.as_str()) };
+    let text = if input.text.is_empty() {
+        example
+    } else {
+        Span::raw(input.text.as_str())
+    };
     let line = Line::from(vec![text, " ".into()]); // a space before the border goes on
     let w = (line.width() as u16 - scroll).min(room);
-    frame.render_widget(Paragraph::new(line).scroll((0, scroll)), Rect::new(x, y, w, 1));
+    frame.render_widget(
+        Paragraph::new(line).scroll((0, scroll)),
+        Rect::new(x, y, w, 1),
+    );
     frame.render_widget(hint, Rect::new(x + w, y, hint_w, 1));
     if focused {
         frame.set_cursor_position((x + col - scroll, y));
@@ -2113,7 +2656,11 @@ fn pill(text: &str, fg: Color, bg: Color) -> Span<'static> {
 /// Wraps `line` into rows of `width` cells, at spaces where it can, continuing past the first
 /// `indent` cells (the line numbers). Paragraph's own wrapping can't indent.
 fn wrap(line: &Line, width: usize, indent: usize) -> Vec<Line<'static>> {
-    let cells: Vec<(char, Style)> = line.spans.iter().flat_map(|s| s.content.chars().map(move |c| (c, s.style))).collect();
+    let cells: Vec<(char, Style)> = line
+        .spans
+        .iter()
+        .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
+        .collect();
     let hang = if width > indent + 8 { indent } else { 0 }; // too narrow: use the whole row
     let (mut rows, mut start) = (Vec::new(), 0);
     while start < cells.len() || rows.is_empty() {
@@ -2129,7 +2676,9 @@ fn wrap(line: &Line, width: usize, indent: usize) -> Vec<Line<'static>> {
                 space = Some(end); // break after it (not inside the line numbers)
             }
         }
-        if end < cells.len() && let Some(s) = space {
+        if end < cells.len()
+            && let Some(s) = space
+        {
             end = s;
         }
         end = end.max(start + 1).min(cells.len()); // a char wider than the row gets one anyway
@@ -2168,16 +2717,23 @@ fn fuzzy_match(filter: &str, path: &str) -> bool {
 
 /// Local time like `ls -l`: "Nov 29 14:05" within the last half year, else "Nov 29  2024".
 fn short_date(t: SystemTime) -> String {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
         return String::new();
     }
     let month = MONTHS[tm.tm_mon.clamp(0, 11) as usize];
-    let recent = SystemTime::now().duration_since(t).is_ok_and(|age| age.as_secs() < 182 * 86400);
+    let recent = SystemTime::now()
+        .duration_since(t)
+        .is_ok_and(|age| age.as_secs() < 182 * 86400);
     if recent {
-        format!("{month} {:>2} {:02}:{:02}", tm.tm_mday, tm.tm_hour, tm.tm_min)
+        format!(
+            "{month} {:>2} {:02}:{:02}",
+            tm.tm_mday, tm.tm_hour, tm.tm_min
+        )
     } else {
         format!("{month} {:>2}  {}", tm.tm_mday, tm.tm_year + 1900)
     }
@@ -2212,14 +2768,30 @@ fn found(path: String, hits: u64, name_match: bool) -> Msg {
     let meta = fs::metadata(&path).ok();
     let dir = meta.as_ref().is_some_and(|m| m.is_dir());
     // A directory's own size is filesystem bookkeeping; 0 keeps folders together when sorting.
-    let size = if dir { 0 } else { meta.as_ref().map_or(0, |m| m.len()) };
+    let size = if dir {
+        0
+    } else {
+        meta.as_ref().map_or(0, |m| m.len())
+    };
     let modified = meta.and_then(|m| m.modified().ok()).unwrap_or(UNIX_EPOCH);
-    Msg::Found(FileHit { path, hits, name_match, dir, size, modified })
+    Msg::Found(FileHit {
+        path,
+        hits,
+        name_match,
+        dir,
+        size,
+        modified,
+    })
 }
 
 /// Name search on one `rg --files` line: the file, plus each directory above it the first time
 /// it shows up (rg doesn't list directories, and this way ignored ones stay out too).
-fn name_matches(re: &Regex, folders_only: bool, path: &str, seen: &mut HashSet<String>) -> Vec<String> {
+fn name_matches(
+    re: &Regex,
+    folders_only: bool,
+    path: &str,
+    seen: &mut HashSet<String>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut dir = path;
     while let Some(i) = dir.rfind('/') {
@@ -2251,7 +2823,11 @@ const GLOB_ERROR: &str = "error parsing glob '";
 /// The reason in rg's message about a bad file pattern, e.g. "unclosed character class; missing ']'".
 fn glob_cause(error: &str) -> Option<String> {
     let (_, rest) = error.split_once(GLOB_ERROR)?;
-    Some(rest.split_once("': ").map_or(rest, |(_, why)| why).to_string())
+    Some(
+        rest.split_once("': ")
+            .map_or(rest, |(_, why)| why)
+            .to_string(),
+    )
 }
 
 /// Boils rga's stderr down to one line for the footer: "couldn't read FILE and N more files:
@@ -2262,7 +2838,10 @@ fn glob_cause(error: &str) -> Option<String> {
 fn read_errors(stderr: impl BufRead) -> (Option<String>, Vec<(String, String)>) {
     let (mut cause, mut last, mut failed, mut first) = (None, None, 0, None);
     // Path, the tool's last word, the innermost cause; `in_file` while lines are about the last one.
-    let (mut files, mut in_file) = (Vec::<(String, Option<String>, Option<String>)>::new(), false);
+    let (mut files, mut in_file) = (
+        Vec::<(String, Option<String>, Option<String>)>::new(),
+        false,
+    );
     for line in stderr.split(b'\n').map_while(Result::ok) {
         let line = String::from_utf8_lossy(&line);
         let l = line.trim();
@@ -2279,7 +2858,8 @@ fn read_errors(stderr: impl BufRead) -> (Option<String>, Vec<(String, String)>) 
             }
             in_file = false;
             if let Some((path, why)) = rest.split_once(": ")
-                && why.contains("(os error") // e.g. "Permission denied (os error 13)"
+                && why.contains("(os error")
+            // e.g. "Permission denied (os error 13)"
             {
                 files.push((path.to_string(), Some(why.to_string()), None));
             }
@@ -2287,7 +2867,9 @@ fn read_errors(stderr: impl BufRead) -> (Option<String>, Vec<(String, String)>) 
         let file = files.last_mut().filter(|_| in_file);
         match l.split_once(": ") {
             Some((n, rest)) if n.parse::<u32>().is_ok() => {
-                let noise = ["ExitStatus(", "subprocess: ", "adapting "].iter().any(|p| rest.starts_with(p));
+                let noise = ["ExitStatus(", "subprocess: ", "adapting "]
+                    .iter()
+                    .any(|p| rest.starts_with(p));
                 if !noise {
                     cause = Some(rest.to_string());
                     if let Some(f) = file {
@@ -2296,7 +2878,8 @@ fn read_errors(stderr: impl BufRead) -> (Option<String>, Vec<(String, String)>) 
                 }
             }
             _ => {
-                let rga_says = l.contains(" adapter: ") || l.starts_with("Error: ") || l == "Caused by:";
+                let rga_says =
+                    l.contains(" adapter: ") || l.starts_with("Error: ") || l == "Caused by:";
                 if let Some(f) = file.filter(|_| !rga_says) {
                     f.1 = Some(l.to_string());
                 }
@@ -2304,9 +2887,16 @@ fn read_errors(stderr: impl BufRead) -> (Option<String>, Vec<(String, String)>) 
             }
         }
     }
-    let unread = files.into_iter().map(|(path, said, why)| (path, said.or(why).unwrap_or_else(|| "no reason given".into())));
+    let unread = files.into_iter().map(|(path, said, why)| {
+        (
+            path,
+            said.or(why).unwrap_or_else(|| "no reason given".into()),
+        )
+    });
     let unread = unread.collect();
-    let Some(first) = first else { return (cause.or(last), unread) };
+    let Some(first) = first else {
+        return (cause.or(last), unread);
+    };
     let more = match failed - 1 {
         0 => String::new(),
         1 => " and 1 more file".into(),
@@ -2341,7 +2931,11 @@ fn parse_preview(line: &str) -> Option<Msg> {
         .filter(|(a, b)| b > a) // the `^` of a name-only preview matches empty strings
         .collect();
     let (text, hits) = clip_line(text, hits);
-    Some(Msg::Preview(PreviewLine { number: data["line_number"].as_u64(), text, hits }))
+    Some(Msg::Preview(PreviewLine {
+        number: data["line_number"].as_u64(),
+        text,
+        hits,
+    }))
 }
 
 /// Cuts a line longer than PREVIEW_LINE_MAX down to that many bytes, starting a little before
@@ -2363,7 +2957,9 @@ fn clip_line(text: String, hits: Vec<(usize, usize)>) -> (String, Vec<(usize, us
     let lead = if start > 0 { "…" } else { "" };
     let tail = if end < text.len() { "…" } else { "" };
     let hits = hits.into_iter().filter(|&(a, b)| a >= start && b <= end);
-    let hits = hits.map(|(a, b)| (a - start + lead.len(), b - start + lead.len())).collect();
+    let hits = hits
+        .map(|(a, b)| (a - start + lead.len(), b - start + lead.len()))
+        .collect();
     (format!("{lead}{}{tail}", &text[start..end]), hits)
 }
 
@@ -2427,14 +3023,22 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 /// (`word`: as rg does it, between non-word characters or the ends).
 fn name_regex(query: &str, case: bool, word: bool) -> Result<Regex, regex::Error> {
     RegexBuilder::new(query).build()?; // errors about the query, not the wrapping below
-    let query = if word { format!(r"(?:^|\W)(?:{query})(?:$|\W)") } else { query.to_string() };
+    let query = if word {
+        format!(r"(?:^|\W)(?:{query})(?:$|\W)")
+    } else {
+        query.to_string()
+    };
     RegexBuilder::new(&query).case_insensitive(!case).build()
 }
 
 /// A path to pass to a program without `--`: `-x.pdf` would read as an option, `./-x.pdf` doesn't.
 /// (rg's paths are relative, so only those can start with `-`.)
 fn as_arg(path: &str) -> String {
-    if path.starts_with('-') { format!("./{path}") } else { path.to_string() }
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    }
 }
 
 fn basename(path: &str) -> &str {
@@ -2457,23 +3061,29 @@ fn badge(f: &FileHit) -> Span<'static> {
     let ext = extension(&f.path);
     // Soft pastels, so they sit well next to any theme.
     let color = rgb(match ext.as_str() {
-        "pdf" => 0xF28B82,                                            // coral
-        "doc" | "docx" | "odt" | "rtf" | "pages" => 0x8AB4F8,         // blue
-        "xls" | "xlsx" | "ods" | "csv" | "numbers" => 0x81C995,       // green
-        "ppt" | "pptx" | "odp" | "key" => 0xFCAD70,                   // orange
-        "md" | "markdown" => 0xC5A3F5,                                // lilac
-        "txt" | "org" | "rst" | "tex" => 0xA8D1E7,                    // pale blue
-        "epub" | "mobi" | "fb2" => 0xFDD663,                          // gold
+        "pdf" => 0xF28B82,                                                      // coral
+        "doc" | "docx" | "odt" | "rtf" | "pages" => 0x8AB4F8,                   // blue
+        "xls" | "xlsx" | "ods" | "csv" | "numbers" => 0x81C995,                 // green
+        "ppt" | "pptx" | "odp" | "key" => 0xFCAD70,                             // orange
+        "md" | "markdown" => 0xC5A3F5,                                          // lilac
+        "txt" | "org" | "rst" | "tex" => 0xA8D1E7,                              // pale blue
+        "epub" | "mobi" | "fb2" => 0xFDD663,                                    // gold
         "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" => 0xE6A8D7, // mauve
-        _ => 0xBCCCDC,                                                // slate
+        _ => 0xBCCCDC,                                                          // slate
     });
-    let label: String = if ext.is_empty() { "-".into() } else { ext.to_uppercase().chars().take(4).collect() };
+    let label: String = if ext.is_empty() {
+        "-".into()
+    } else {
+        ext.to_uppercase().chars().take(4).collect()
+    };
     format!("{label:^5}").fg(INK).bg(color).bold()
 }
 
 /// "2.3 MB · 14 pages" / "4.1 KB · 120 lines" / "1.0 MB".
 fn file_info(path: &str, stale: &dyn Fn() -> bool) -> String {
-    let Ok(meta) = fs::metadata(path) else { return String::new() };
+    let Ok(meta) = fs::metadata(path) else {
+        return String::new();
+    };
     match length(path, meta.len(), stale) {
         Some(len) => format!("{} · {len}", human_size(meta.len())),
         None => human_size(meta.len()),
@@ -2483,10 +3093,20 @@ fn file_info(path: &str, stale: &dyn Fn() -> bool) -> String {
 /// `stale`: the preview moved on, so stop counting.
 fn length(path: &str, size: u64, stale: &dyn Fn() -> bool) -> Option<String> {
     if extension(path) == "pdf" {
-        let out = Command::new("pdfinfo").arg(as_arg(path)).stderr(Stdio::null()).output().ok()?;
+        let out = Command::new("pdfinfo")
+            .arg(as_arg(path))
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let pages = stdout.lines().find_map(|l| l.strip_prefix("Pages:"))?.trim();
-        return Some(format!("{pages} page{}", if pages == "1" { "" } else { "s" }));
+        let pages = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("Pages:"))?
+            .trim();
+        return Some(format!(
+            "{pages} page{}",
+            if pages == "1" { "" } else { "s" }
+        ));
     }
     // Reads in chunks, so memory stays flat; skips files over 64 MB to stay snappy.
     if size > 64 << 20 {
@@ -2521,7 +3141,11 @@ fn human_size(bytes: u64) -> String {
         size /= 1024.0;
         unit += 1;
     }
-    if unit == 0 { format!("{bytes} B") } else { format!("{size:.1} {}", UNITS[unit]) }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{size:.1} {}", UNITS[unit])
+    }
 }
 
 /// `obsidian://` URL for a Markdown note inside an Obsidian vault (a parent dir has `.obsidian/`).
@@ -2533,13 +3157,18 @@ fn obsidian_url(path: &Path) -> Option<String> {
     if !abs.ancestors().any(|dir| dir.join(".obsidian").is_dir()) {
         return None;
     }
-    Some(format!("obsidian://open?path={}", percent_encode(abs.to_str()?)))
+    Some(format!(
+        "obsidian://open?path={}",
+        percent_encode(abs.to_str()?)
+    ))
 }
 
 fn percent_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -2550,10 +3179,14 @@ fn missing_tools() -> Vec<&'static str> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let on_path = |name: &str| {
         std::env::split_paths(&path).any(|dir| {
-            fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            fs::metadata(dir.join(name))
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
     };
-    ["rga", "rg"].into_iter().filter(|name| !on_path(name)).collect()
+    ["rga", "rg"]
+        .into_iter()
+        .filter(|name| !on_path(name))
+        .collect()
 }
 
 /// Remembered settings (theme, sort, search, split): $XDG_CONFIG_HOME/grepvine/NAME or
@@ -2588,17 +3221,26 @@ const MODE_WORDS: [&str; 3] = ["contents", "names", "both"];
 /// now, which may come from options for this run).
 fn remember(word: &str, on: bool) {
     let saved = load_config("search").unwrap_or_default();
-    save_config("search", &updated_words(&saved, &[word], on.then_some(word)));
+    save_config(
+        "search",
+        &updated_words(&saved, &[word], on.then_some(word)),
+    );
 }
 
 fn remember_mode(mode: Mode) {
     let saved = load_config("search").unwrap_or_default();
-    save_config("search", &updated_words(&saved, &MODE_WORDS, Some(&mode.label().to_lowercase())));
+    save_config(
+        "search",
+        &updated_words(&saved, &MODE_WORDS, Some(&mode.label().to_lowercase())),
+    );
 }
 
 /// `saved` without the words in `drop`, plus `add`.
 fn updated_words(saved: &str, drop: &[&str], add: Option<&str>) -> String {
-    let mut words: Vec<&str> = saved.split_whitespace().filter(|w| !drop.contains(w)).collect();
+    let mut words: Vec<&str> = saved
+        .split_whitespace()
+        .filter(|w| !drop.contains(w))
+        .collect();
     words.extend(add);
     words.join(" ")
 }
@@ -2625,7 +3267,9 @@ fn split_flags(args: impl IntoIterator<Item = String>) -> Vec<String> {
                 out.push(arg);
                 out.extend(args.by_ref());
             }
-            Some((key, value)) if key.starts_with("--") => out.extend([key.to_string(), value.to_string()]),
+            Some((key, value)) if key.starts_with("--") => {
+                out.extend([key.to_string(), value.to_string()])
+            }
             _ if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 => {
                 let (flags, value) = match arg[1..].split_once('g') {
                     Some((flags, value)) => (flags, Some(value)),
@@ -2661,12 +3305,16 @@ fn parse_args() -> Args {
     let (mut contents, mut names) = (false, false); // -c and -n add up
     let mut theme = None; // from --theme
     // --sort replaces the remembered order (including its direction); -r flips either.
-    let (mut sort, mut reverse) = load_config("sort").as_deref().and_then(parse_sort).unwrap_or((Sort::Hits, false));
+    let (mut sort, mut reverse) = load_config("sort")
+        .as_deref()
+        .and_then(parse_sort)
+        .unwrap_or((Sort::Hits, false));
     let mut cli_reverse = false;
     // Options turn toggles on and pick the mode for this run; otherwise the remembered ones.
     let search = load_config("search").unwrap_or_default();
     let saved = |w: &str| search.split_whitespace().any(|s| s == w);
-    let (mut all, mut fixed, mut case, mut word) = (saved("all"), saved("plain"), saved("case"), saved("word"));
+    let (mut all, mut fixed, mut case, mut word) =
+        (saved("all"), saved("plain"), saved("case"), saved("word"));
     let (mut words, mut globs) = (Vec::new(), Vec::new());
     let mut args = split_flags(std::env::args().skip(1)).into_iter();
     while let Some(arg) = args.next() {
@@ -2703,23 +3351,45 @@ fn parse_args() -> Args {
     }
     // Precedence: --theme, then $GREPVINE_THEME (both must name a theme), then the last Ctrl-T choice.
     let find_theme = |name: &str| THEMES.iter().position(|t| t.name == name.trim());
-    let env_theme = std::env::var("GREPVINE_THEME").ok().filter(|v| !v.is_empty());
+    let env_theme = std::env::var("GREPVINE_THEME")
+        .ok()
+        .filter(|v| !v.is_empty());
     let theme = match theme.or(env_theme.map(|v| ("$GREPVINE_THEME", v))) {
         Some((from, name)) => find_theme(&name).unwrap_or_else(|| {
             eprintln!("unknown theme in {from}: {name}\n{USAGE}");
             std::process::exit(2);
         }),
-        None => load_config("theme").and_then(|name| find_theme(&name)).unwrap_or(0),
+        None => load_config("theme")
+            .and_then(|name| find_theme(&name))
+            .unwrap_or(0),
     };
     let mode = match (contents, names) {
         (true, true) => Mode::Both,
         (false, true) => Mode::Names,
         (true, false) => Mode::Contents,
-        _ => MODES.into_iter().zip(MODE_WORDS).find(|&(_, w)| saved(w)).map_or(Mode::Contents, |(m, _)| m),
+        _ => MODES
+            .into_iter()
+            .zip(MODE_WORDS)
+            .find(|&(_, w)| saved(w))
+            .map_or(Mode::Contents, |(m, _)| m),
     };
-    let split = load_config("split").and_then(|s| s.trim().parse().ok()).map_or(SPLIT.0, |p: u16| p.clamp(SPLIT.1, SPLIT.2));
+    let split = load_config("split")
+        .and_then(|s| s.trim().parse().ok())
+        .map_or(SPLIT.0, |p: u16| p.clamp(SPLIT.1, SPLIT.2));
     let (query, globs, reverse) = (words.join(" "), globs.join(" "), reverse != cli_reverse);
-    Args { mode, query, theme, sort, reverse, all, fixed, case, word, globs, split }
+    Args {
+        mode,
+        query,
+        theme,
+        sort,
+        reverse,
+        all,
+        fixed,
+        case,
+        word,
+        globs,
+        split,
+    }
 }
 
 /// Set by SIGTERM or SIGINT: quit through the normal path, which restores the terminal.
@@ -2746,7 +3416,12 @@ extern "C" fn on_quit_signal(sig: libc::c_int) {
 
 fn handle_quit_signals() {
     for sig in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
-        unsafe { libc::signal(sig, on_quit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+        unsafe {
+            libc::signal(
+                sig,
+                on_quit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            )
+        };
     }
 }
 
@@ -2754,18 +3429,33 @@ fn handle_quit_signals() {
 type Tty = Terminal<CrosstermBackend<fs::File>>;
 
 fn open_tty() -> io::Result<fs::File> {
-    fs::OpenOptions::new().read(true).write(true).open("/dev/tty")
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
 }
 
 fn enter_tui(tty: &mut impl io::Write) -> io::Result<()> {
     enable_raw_mode()?;
-    execute!(tty, EnterAlternateScreen, ClearScreen(ClearType::All), EnableMouseCapture, EnableBracketedPaste)
+    execute!(
+        tty,
+        EnterAlternateScreen,
+        ClearScreen(ClearType::All),
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )
 }
 
 fn leave_tui() {
     let _ = disable_raw_mode();
     if let Ok(mut tty) = open_tty() {
-        let _ = execute!(tty, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, Show);
+        let _ = execute!(
+            tty,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        );
     }
 }
 
@@ -2784,8 +3474,14 @@ fn editor_args(editor: &str, path: &str, line: Option<u64>) -> Vec<String> {
 
 /// Ctrl-V: runs $VISUAL or $EDITOR (else vi) on `path`, at `line`. The TUI steps aside meanwhile.
 fn run_editor(terminal: &mut Tty, path: &str, line: Option<u64>) -> io::Result<String> {
-    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.trim().is_empty());
-    let editor = var("VISUAL").or_else(|| var("EDITOR")).unwrap_or_else(|| "vi".into());
+    let var = |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|v: &String| !v.trim().is_empty())
+    };
+    let editor = var("VISUAL")
+        .or_else(|| var("EDITOR"))
+        .unwrap_or_else(|| "vi".into());
     leave_tui();
     // Through sh, as $EDITOR may carry options ("code -w").
     let status = Command::new("sh")
@@ -2802,7 +3498,10 @@ fn run_editor(terminal: &mut Tty, path: &str, line: Option<u64>) -> io::Result<S
     *terminal = Terminal::new(CrosstermBackend::new(tty))?;
     Ok(match status {
         Ok(s) if s.success() => String::new(),
-        Ok(s) => format!("{editor} exited with {}", s.code().map_or("a signal".into(), |c| c.to_string())),
+        Ok(s) => format!(
+            "{editor} exited with {}",
+            s.code().map_or("a signal".into(), |c| c.to_string())
+        ),
         Err(e) => format!("failed to run {editor}: {e}"),
     })
 }
@@ -2831,15 +3530,20 @@ fn run(terminal: &mut Tty, app: &mut App) -> io::Result<()> {
             // Esc that fast). With Option as Meta, ⌥↓ arrives as Esc Esc [ B, which crossterm
             // reads as Esc, '[', 'B': Esc alone would quit, so put Alt+↓ back together.
             if let Event::Key(k) = ev
-                && (k.code, k.modifiers, k.kind) == (KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Press)
+                && (k.code, k.modifiers, k.kind)
+                    == (KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Press)
                 && event::poll(Duration::ZERO)?
             {
                 match event::read()? {
                     Event::Key(mut key) if key.kind == KeyEventKind::Press => {
                         key.modifiers |= KeyModifiers::ALT;
-                        if matches!(key.code, KeyCode::Char('[' | 'O')) && event::poll(Duration::ZERO)? {
+                        if matches!(key.code, KeyCode::Char('[' | 'O'))
+                            && event::poll(Duration::ZERO)?
+                        {
                             match event::read()? {
-                                Event::Key(k) if csi_key(k.code).is_some() => key.code = csi_key(k.code).unwrap(),
+                                Event::Key(k) if csi_key(k.code).is_some() => {
+                                    key.code = csi_key(k.code).unwrap()
+                                }
                                 other => next = Some(other),
                             }
                         }
@@ -2850,7 +3554,13 @@ fn run(terminal: &mut Tty, app: &mut App) -> io::Result<()> {
             }
             // Any event redraws (a resize too), except mouse movement: mouse capture reports
             // every move, and nothing reacts to it.
-            dirty |= !matches!(ev, Event::Mouse(MouseEvent { kind: MouseEventKind::Moved, .. }));
+            dirty |= !matches!(
+                ev,
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    ..
+                })
+            );
             match ev {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if app.handle_key(key) {
@@ -2880,7 +3590,10 @@ fn run(terminal: &mut Tty, app: &mut App) -> io::Result<()> {
             }
         }
 
-        if app.search_due.is_some_and(|t| t.elapsed() >= SEARCH_DEBOUNCE) {
+        if app
+            .search_due
+            .is_some_and(|t| t.elapsed() >= SEARCH_DEBOUNCE)
+        {
             app.start_search();
             dirty = true;
         }
@@ -2908,7 +3621,11 @@ fn main() -> io::Result<()> {
     let missing = missing_tools();
     if !missing.is_empty() {
         let color = io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-        let (cmd, url, off) = if color { ("\x1b[1;35m", "\x1b[4m", "\x1b[0m") } else { ("", "", "") };
+        let (cmd, url, off) = if color {
+            ("\x1b[1;35m", "\x1b[4m", "\x1b[0m")
+        } else {
+            ("", "", "")
+        };
         eprintln!(
             "grepvine needs rga (ripgrep-all) and rg (ripgrep) on PATH. Missing: {}\n\n\
              Install on macOS:\n    {cmd}brew install ripgrep-all ripgrep{off}\n\
